@@ -1,6 +1,8 @@
 //! Routing lives only for the authenticated session. Windows audio and a
 //! consented browser tab are mutually exclusive sources, including on errors.
 use crate::{
+    mirror::Mirror,
+    routing::Route,
     sound::{Audio, Packet, FRAME_MS},
     tab::Tab,
     worker,
@@ -10,18 +12,30 @@ use serde_json::{json, Value};
 use std::{
     io::{self, Write},
     path::Path,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 #[derive(Default)]
 pub struct Listening {
+    request: Option<u64>,
+    opening: Option<JoinHandle<Result<Mirror>>>,
+    pending: Option<(u32, bool, Instant)>,
+    synchronized: Option<Synchronized>,
     source: Option<Audio>,
     muted: bool,
     tab: Option<Tab>,
     clock: Clock,
 }
 
+struct Synchronized {
+    route: Option<Route>,
+    mirror: Mirror,
+    generation: u32,
+}
+
 pub enum Output {
+    Timed(Vec<u8>),
     Packet(Instant, u64, Vec<u8>),
     State(Value),
     Idle,
@@ -81,10 +95,16 @@ fn delay(msg: &Value) -> Result<u16> {
 }
 
 impl Listening {
+    pub fn is_synchronized(&self) -> bool {
+        self.synchronized.is_some() || self.pending.is_some()
+    }
     pub fn active(&self) -> bool {
-        self.source.is_some()
+        self.source.is_some() || self.synchronized.is_some()
     }
     fn status(&self) -> Value {
+        if let Some(s) = &self.synchronized {
+            return json!({"t":"audio","route":"sync","enabled":true,"generation":s.generation,"request":self.request});
+        }
         let route = if self.tab.is_some() {
             "tab"
         } else if self.muted {
@@ -94,9 +114,16 @@ impl Listening {
         } else {
             "laptop"
         };
-        json!({"t":"audio","route":route,"enabled":self.active()})
+        json!({"t":"audio","route":route,"enabled":self.active(),"request":self.request})
     }
     fn stop(&mut self) -> Result<()> {
+        // An outstanding preparation can finish, but will never route audio.
+        self.pending = None;
+        if let Some(mut s) = self.synchronized.take() {
+            if let Some(route) = &mut s.route {
+                route.close()?;
+            }
+        }
         let had_tab = self.tab.take().is_some();
         self.source = None;
         self.clock.prev = None;
@@ -127,7 +154,11 @@ impl Listening {
         ffmpeg: &Path,
         test: bool,
         negotiated: bool,
+        timed_channel: bool,
+        origin: Instant,
     ) -> Result<Value> {
+        // Tag delayed startup, device and tab events as well as direct replies.
+        self.request = msg["request"].as_u64();
         let route = match msg.get("route") {
             Some(r) => r.as_str().context("Invalid audio output")?,
             None => {
@@ -144,8 +175,28 @@ impl Listening {
         );
         match route {
             "laptop" => self.stop()?,
+            "sync" => {
+                ensure!(timed_channel, "Reconnect to start synchronized audio");
+                let generation = u32::try_from(
+                    msg["generation"]
+                        .as_u64()
+                        .context("Missing audio generation")?,
+                )?;
+                self.stop()?;
+                ensure!(
+                    self.opening.is_none(),
+                    "Audio setup is finishing. Retry Both in a moment."
+                );
+                // Never stall the video and input loop on cold WASAPI devices.
+                self.opening = Some(
+                    thread::Builder::new()
+                        .spawn(move || Mirror::prepare(origin, generation, test))?,
+                );
+                self.pending = Some((generation, test, Instant::now()));
+                return Ok(json!({"t":"syncStarting","generation":generation}));
+            }
             "both" | "phone" => {
-                if self.tab.is_some() {
+                if self.tab.is_some() || self.is_synchronized() {
                     self.stop()?;
                 }
                 if self.source.is_none() {
@@ -173,6 +224,37 @@ impl Listening {
         Ok(self.status())
     }
     pub fn poll(&mut self, ffmpeg: &Path, origin: Instant) -> Result<Output> {
+        if self
+            .pending
+            .is_some_and(|(_, _, start)| start.elapsed() > Duration::from_secs(8))
+        {
+            bail!("Windows audio did not open in time. Try Both again.");
+        }
+        if self.opening.as_ref().is_some_and(JoinHandle::is_finished) {
+            let result = self.opening.take().unwrap().join();
+            if let Some((generation, test, _)) = self.pending.take() {
+                let mirror =
+                    result.map_err(|_| anyhow::anyhow!("Windows audio setup stopped"))??;
+                mirror.play()?;
+                let route = if test {
+                    None
+                } else {
+                    Some(Route::start(mirror.speaker_name(), mirror.cable_name())?)
+                };
+                self.synchronized = Some(Synchronized {
+                    route,
+                    mirror,
+                    generation,
+                });
+                return Ok(Output::State(self.status()));
+            }
+        }
+        if let Some(sync) = &mut self.synchronized {
+            if let Some(route) = &mut sync.route {
+                route.check()?;
+            }
+            return Ok(sync.mirror.try_block()?.map_or(Output::Idle, Output::Timed));
+        }
         if let Some(tab) = &mut self.tab {
             if let Some(pcm) = tab.poll()? {
                 self.source = Some(Audio::from_tab(ffmpeg, pcm)?);
@@ -192,6 +274,39 @@ impl Listening {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_preparation_cannot_change_a_newer_route() -> Result<()> {
+        let mut audio = Listening::default();
+        let origin = Instant::now();
+        let ffmpeg = Path::new("");
+        let start = json!({"route":"sync","generation":7,"request":7});
+        assert!(audio
+            .select(&start, ffmpeg, true, true, false, origin)
+            .is_err());
+        assert_eq!(
+            audio.select(&start, ffmpeg, true, true, true, origin)?["t"],
+            "syncStarting"
+        );
+        assert!(audio.is_synchronized());
+        let off = audio.select(
+            &json!({"route":"laptop","request":8}),
+            ffmpeg,
+            true,
+            true,
+            true,
+            origin,
+        )?;
+        assert_eq!(off["request"], 8);
+        assert!(!audio.is_synchronized());
+        while audio.opening.is_some() {
+            assert!(origin.elapsed() < Duration::from_secs(2));
+            assert!(matches!(audio.poll(ffmpeg, origin)?, Output::Idle));
+            thread::yield_now();
+        }
+        assert!(!audio.active());
+        assert_eq!(audio.status()["route"], "laptop");
+        Ok(())
+    }
     #[test]
     fn packet_clock_tolerates_jitter_drops_silence_and_restarts() {
         let origin = Instant::now();

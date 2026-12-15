@@ -6,9 +6,11 @@ The Rust host runs in the Windows tray. **You can close the laptop browser after
 
 [Setup and controls](START-HERE.md) · [Build and test](#build-on-windows) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md)
 
-## New in 0.2.1
+## New in 0.3.0
 
-**Controls → Audio output** offers Laptop, Phone and Both. Audio uses 10 ms Opus packets with bounded queues. Phone temporarily mutes the default laptop output. Both can use [optional Chrome tab sync](START-HERE.md#audio-timing) for YouTube with a remembered 0–500 ms laptop delay. Only this optional mode requires the laptop dashboard to stay open.
+- **Two fingers scroll at any zoom.** Pinch to zoom around your fingertips. Tap **Pan** to move the enlarged view with one finger, then tap it again to resume control.
+- **Controls → Audio output → Both** automatically aligns laptop and phone playback for apps that follow the Windows default output. It requires the separately licensed [VB-Audio VB-CABLE](https://vb-audio.com/Cable/) driver. After [one-time setup](START-HERE.md#audio-timing), choose Both from the phone with the laptop dashboard closed. Expect roughly 100 ms of added audio delay plus device latency. Actual speaker timing varies.
+- **Laptop** and **Phone** work without the driver. If automatic sync is unavailable, choose **Play both without sync** for direct playback on both devices. Optional manual Chrome tab sync remains available there.
 
 ## New in 0.2
 
@@ -31,7 +33,7 @@ This is an early Windows x64 build for one saved home network, one optional temp
 
 The phone needs a browser that supports WebRTC and passkeys, permission to use the local network, and one-time trust in a unique local certificate. Review the **complete** fingerprint on the laptop before granting device-wide trust. Do not expose these ports to the internet.
 
-Luma Desk runs a separate **FFmpeg** executable. Use a Windows build with lavfi, ddagrab, tee, framecrc and at least one supported H.264 path (AMD AMF with vpp_amf, NVIDIA NVENC, Intel QSV, or libx264). HEVC is optional. System audio needs libopus. Add FFmpeg to PATH before running the installer. FFmpeg is not bundled.
+Luma Desk runs a separate **FFmpeg** executable. Use a Windows build with lavfi, ddagrab, tee, framecrc and at least one supported H.264 path (AMD AMF with vpp_amf, NVIDIA NVENC, Intel QSV, or libx264). HEVC is optional. Phone, direct dual playback and manual tab audio need libopus. Add FFmpeg to PATH before running the installer. Neither FFmpeg nor VB-CABLE is bundled.
 
 ## Build on Windows
 
@@ -59,6 +61,7 @@ $env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'luma-desk-lab-build'
 cargo build --locked --release --features idle-test --bin luma-desk
 $env:LAB_EXE = Join-Path $env:CARGO_TARGET_DIR 'release\luma-desk.exe'
 $env:CYCLES = '3'
+node tests/sync-audio.cjs
 node tests/browser.cjs
 ```
 
@@ -70,11 +73,13 @@ For an idle sample, close the dashboard, disconnect the phone and use `node test
 
 1. A local dashboard on loopback controls pairing. The selected Windows Private network serves HTTPS with local multicast DNS. The host requires both a browser binding and a passkey assertion for a new session.
 2. A session worker starts FFmpeg after authorization. DXGI captures Windows output 0. FFmpeg interleaves packet sizes and Annex B frames on one pipe. A bounded queue discards stale prediction chains until a keyframe.
-3. The Rust str0m library sends WebRTC video and optional WASAPI/Opus audio directly to the browser. A WebCodecs path handles some receivers with limited H.264 negotiation. The browser uses the embedded HTML, CSS and JavaScript with no external CDN or runtime framework.
+3. The Rust str0m library sends WebRTC video and optional Opus audio directly to the browser. Automatic Both uses an encrypted WebRTC data channel for 5 ms blocks of 48 kHz stereo, 16-bit PCM (about 1.54 Mbps before overhead). Startup clock measurements and periodic drift correction align the two playback schedules. A WebCodecs path handles some receivers with limited H.264 negotiation.
 4. The host owns the worker through a Windows job. Closing the desktop switch leaves the host running. Stopping hosting exits the tray process and its worker. No relay, public ICE server or cloud login is required for the stream.
 
 The optional Windows integration test `cargo test --release --locked --bin luma-desk isolated_window_video -- --ignored --nocapture` briefly creates a test card and captures only that window with FFmpeg. It needs an interactive desktop and a build of FFmpeg with gfxcapture. It saves no media.
 
+With physical speakers selected and VB-CABLE idle, `cargo test --release --locked --bin luma-desk hardware_silent_cable_timing -- --ignored --nocapture` checks the timing of 100 silent stereo packets without switching outputs. Measuring actual speaker alignment requires a separate recording of both devices.
+
 ## License
 
-Luma Desk source is offered under [MIT](LICENSE). Third-party components retain their own terms. See [dependency notices](THIRD-PARTY-NOTICES.txt). The installer excludes FFmpeg. Run `python tools/notices.py` after changing dependencies and review the diff before packaging.
+Luma Desk source is offered under [MIT](LICENSE). Third-party components retain their own terms. See [dependency notices](THIRD-PARTY-NOTICES.txt) and [VB-Audio’s donationware licensing terms](https://vb-audio.com/Services/licensing.htm). Run `python tools/notices.py` after changing dependencies and review the diff before packaging.

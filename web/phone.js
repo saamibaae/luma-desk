@@ -141,7 +141,8 @@ function renderMetrics(){
   phoneMetric:'Phone · '+(sample.counter||'decoded'),controlRtt:format(ping||null,0,' ms'),
   dropLabel:raw?'Frames skipped':'Frame drops',frameDrops:format(sample.drops),
   packetLoss:format(sample.loss*100,2,'%'),jitter:format(sample.jitter,1,' ms'),
-  audioBuffer:format(sample.audioBuffer,1,' ms'),
+  audioLabel:audioRoute==='sync'?'Audio clock':'Audio buffer',
+  audioBuffer:audioRoute==='sync'?(syncPlayer?.timing==='timestamp'?'Device':'Estimated'):format(sample.audioBuffer,1,' ms'),
   decodeTime:format(sample.decode,1,' ms'),queueLabel:raw?'Decode queue':'Jitter buffer',
   queueDepth:raw?format(sample.queue,0,' frames'):format(sample.buffer,1,' ms'),
   metricNote:raw?'Video rates and skips cover the last second. Queue counts pending decode requests. A dash means unavailable.':
@@ -182,6 +183,7 @@ async function report(){
     Number.isFinite(r.framesRendered)?'rendered':'submitted';
   const n=raw?decoded:(r.framesDecoded??r.framesRendered??(video.requestVideoFrameCallback?shown:undefined));
   const now={time:performance.now(),id:r.id,n,counter,lost:r.packetsLost,got:r.packetsReceived,
+   sync:syncPlayer?.metrics(),
    shown:!raw&&video.requestVideoFrameCallback?shown:undefined,
    dropped:raw?rawDrops:r.framesDropped,bytes:raw?rawBytes:r.bytesReceived,
    audioTime:a.jitterBufferDelay,audioCount:a.jitterBufferEmittedCount,
@@ -200,6 +202,11 @@ async function report(){
    decode:averageMs(now.decodeTime,last.decodeTime,delta(now.decoded,last.decoded)),
    buffer:averageMs(now.bufferTime,last.bufferTime,delta(now.emitted,last.emitted))};
   const message={t:'feedback',rtt:ping||undefined};
+  if(now.sync?.generation!=null&&now.sync.generation===last.sync?.generation){
+   const count=delta(now.sync.received,last.sync.received);
+   const gaps=['missing','late','rejected','dropped'].reduce((s,k)=>s+delta(now.sync[k],last.sync[k]),0);
+   if(count>20&&Number.isFinite(gaps))message.audioGaps=Math.min(1,gaps/count);
+  }
   for(const [name,value] of Object.entries({fps,submitted,actualMbps,loss,dropped}))if(Number.isFinite(value))message[name]=value;
   send(message);renderMetrics();
  }catch{} // A transient stats failure must not stop the control heartbeat.
@@ -215,7 +222,19 @@ function message(e){
  case 'clipboard':$('clip').value=m.text;toast('Laptop text loaded');break;
  case 'confirm':if(confirm('Confirm '+m.action+' on the laptop? You will lose this connection.'))send({t:'system',action:m.action,nonce:m.nonce,confirm:true});break;
  case 'dark':$('dark').classList.toggle('chosen',m.on);break;
- case 'audio':audioState(m.route,m.enabled);if(m.error)toast(m.error);break;
+ case 'syncPong':syncPlayer?.pong(m);break;
+ case 'syncStarting':
+  if(syncPlayer&&m.generation===audioRequest)$('audioNote').textContent='Opening laptop speakers…';
+  break;
+ case 'audio':
+  if(m.request!=null&&m.request!==audioRequest)break;
+  if(m.route==='sync'){
+   if(!syncPlayer||m.generation!==audioRequest)break;
+   syncPlayer.begin(m.generation);
+  }else if(syncPlayer&&m.error)syncError=m.error;
+  audioState(m.route,m.enabled);
+  if(m.error)toast(m.error);
+  break;
  case 'stream':case 'stats':
  {
  const switched=stats.transport!==m.transport;
@@ -249,6 +268,10 @@ async function connect(grant){
  p.addTransceiver('video',{direction:'recvonly'});p.addTransceiver('audio',{direction:'recvonly'});
  ch=p.createDataChannel('control');
  frames=p.createDataChannel('frames');frames.binaryType='arraybuffer';frames.onmessage=e=>{if(pc===p)receiveFrame(e)};
+ syncChannel=p.createDataChannel('sync',{ordered:false,maxRetransmits:0});
+ syncChannel.binaryType='arraybuffer';
+ syncChannel.onmessage=e=>{if(pc===p)syncPlayer?.packet(e.data)};
+ syncChannel.onclose=()=>{if(pc===p&&syncPlayer)syncFailed('Audio link closed. Reconnect to sync.')};
  ch.onmessage=e=>{if(pc===p)message(e)};
  ch.onopen=()=>{if(pc!==p)return;lastPong=performance.now();config();send({t:'ping',id:performance.now()});feedback=setInterval(report,1000);$('loading').textContent='Starting video…'};
  ch.onclose=()=>{if(p===pc)end('Session ended on the laptop.')};
@@ -259,7 +282,8 @@ async function connect(grant){
 function end(reason=''){
  testMode(false);clearMods();clearTimeout(timer);clearInterval(feedback);
  if(ch?.readyState==='open'){send({t:'release'});send({t:'bye'})}
- const p=pc;pc=null;ch=null;frames=null;p?.close();
+ const p=pc;pc=null;ch=null;frames=syncChannel=null;p?.close();
+ syncError='';
  if(frameMonitor!=null)video.cancelVideoFrameCallback?.(frameMonitor);
  audioState('laptop',false);
  resetDecoder();video.srcObject=null;sound.srcObject=null;ctx.clearRect(0,0,canvas.width,canvas.height);
@@ -273,6 +297,7 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden&&pc)end('Di
 $('end').onclick=()=>end();$('quality').onchange=$('codec').onchange=config;
 $('more').onclick=()=>{show('panel',true);renderMetrics()};$('close').onclick=()=>show('panel',false);
 let audioRoute='laptop',tabLive=false,playAttempt=0;
+let syncChannel,syncPlayer,syncError='',audioRequest=0;
 const routes=[...document.querySelectorAll('#audioRoutes button')];
 // Save only the timing adjustment. Every session starts on Laptop.
 try{
@@ -281,34 +306,63 @@ try{
   $('syncDelay').value=saved;$('delayValue').textContent=saved+' ms';
  }
 }catch{}
+function stopSync(){
+ const active=syncPlayer;syncPlayer=null;
+ active?.stop();
+}
+function syncFailed(reason){
+ routeAudio('laptop',reason);
+ toast(reason);
+}
+async function syncBoth(){
+ if(ch?.readyState!=='open'||syncPlayer)return;
+ if(syncChannel?.readyState!=='open'||!window.DeskSync)return syncFailed('Automatic sync is unavailable. Reconnect to retry.');
+ const request=++audioRequest;
+ ++playAttempt; // Ignore delayed play() rejection from the previous route.
+ syncError='';show('directAudio',false);
+ show('tabSync',false);show('syncSettings',false);
+ $('audioNote').textContent='Matching playback clocks…';
+ const player=syncPlayer=new DeskSync(send,reason=>{if(syncPlayer===player)syncFailed(reason)});
+ try{
+  // Unlock Web Audio during the tap, before waiting for the laptop clock.
+  await player.start();
+  if(syncPlayer!==player)return;
+  sound.muted=true;sound.pause();
+  send({t:'audio',route:'sync',generation:request,request});
+ }catch(e){if(syncPlayer===player)syncFailed(e.message)}
+}
 function audioState(route,enabled){
  audioRoute=route;tabLive=route==='tab'&&enabled;
- if(route==='laptop'){
+ if(route!=='sync')stopSync();
+ if(route==='laptop'||route==='sync'){
   playAttempt++;sound.muted=true;sound.pause();
   $('audioBuffer').textContent='—';
  }
- const mode=route==='tab'?'both':route;
+ const mode=route==='tab'||route==='sync'?'both':route;
  for(const b of routes){
   const selected=b.dataset.route===mode;
   b.classList.toggle('chosen',selected);b.setAttribute('aria-pressed',String(selected));
  }
- show('tabSync',mode==='both');show('syncSettings',tabLive);
+ show('directAudio',route==='laptop'&&!!syncError);
+ show('tabSync',route==='both'||route==='tab');show('syncSettings',tabLive);
  $('tabSync').textContent=route==='tab'?(tabLive?'Stop tab sync':'Cancel tab sync'):'Sync a Chrome tab';
  $('audioNote').textContent={
-  laptop:'Choose Phone to mute the laptop temporarily, or Both to hear both devices.',
+  laptop:syncError||'Phone temporarily mutes the laptop. Both automatically syncs playback using VB-CABLE.',
+  sync:'Automatic sync is on. Choose Laptop to return Windows audio to your speakers.',
   phone:'Laptop mute requested. If your phone goes silent too, choose Both. Manual volume changes take priority.',
   both:'The phone may play slightly later. For YouTube, sync a Chrome tab to adjust the laptop timing.',
   tab:tabLive?'Playing the selected Chrome tab on both devices. Keep laptop settings open.':
    'Within two minutes, open Luma Desk Switch → Open settings on the laptop. Choose Share tab audio, then your YouTube tab with audio enabled.'
  }[route];
 }
-function routeAudio(route){
+function routeAudio(route,error=''){
  if(ch?.readyState!=='open')return;
+ if(route!=='laptop'&&!sound.srcObject?.getAudioTracks().length){toast('Reconnect to enable phone audio');return}
+ stopSync();syncError=error;
  const attempt=++playAttempt,current=pc;
  if(route==='laptop'){
   sound.muted=true;sound.pause();
  }else{
-  if(!sound.srcObject?.getAudioTracks().length){toast('Reconnect to enable phone audio');return}
   // Play inside the user gesture. Waiting for the first packet here would
   // deadlock browsers that resolve play only when audio actually starts.
   sound.muted=false;
@@ -317,9 +371,10 @@ function routeAudio(route){
    routeAudio('laptop');toast('Phone playback was blocked. Tap Phone or Both to retry.');
   });
  }
- send({t:'audio',route,delay:Number($('syncDelay').value)});
+ send({t:'audio',request:++audioRequest,route,delay:Number($('syncDelay').value)});
 }
-for(const b of routes)b.onclick=()=>routeAudio(b.dataset.route);
+for(const b of routes)b.onclick=b.dataset.route==='both'?syncBoth:()=>routeAudio(b.dataset.route);
+$('directAudio').onclick=()=>routeAudio('both');
 $('tabSync').onclick=()=>routeAudio(audioRoute==='tab'?'laptop':'tab');
 function adjustDelay(step=0){
  const slider=$('syncDelay');
@@ -350,7 +405,7 @@ buttons('power',{Lock:'lock',Sleep:'sleep',Restart:'restart','Shut down':'shutdo
 
 // Coordinates are always relative to the transformed desktop, never to letterbox bars.
 const glass=$('glass'),screenBox=$('screen');
-let scale=1,x=0,y=0,relative=false,drag=false,held=false,hold,gesture;
+let scale=1,x=0,y=0,relative=false,drag=false,held=false,hold,gesture,panning=false;
 const pointers=new Map();
 const clamp=(v,min,max)=>Math.min(max,Math.max(min,v));
 let windowRect=null,windowVideo=false,follow=true,lastFollow=0,request='',requestTimer;
@@ -368,8 +423,11 @@ function layout(){
  const maxX=Math.max(0,(w*scale-vw)/2),maxY=Math.max(0,(h*scale-vh)/2);
  x=clamp(x,-maxX,maxX);y=clamp(y,-maxY,maxY);
  screenBox.style.transform='translate('+x+'px,'+y+'px) scale('+scale+')';
+ show('pan',scale>1);
+ if(scale===1&&panning)setPan(false);
 }
 function fit(){
+ resetTouch();
  if(request==='focusWindow')finishRequest();
  windowRect=null;scale=1;x=y=0;layout();
 }
@@ -413,7 +471,7 @@ function setWindowVideo(on){
   toast(on?'Streaming one window · Audio is system-wide':'Sharing the desktop');
  }
 }
-function trackPointer(){return relative&&scale>1&&follow&&!windowVideo}
+function trackPointer(){return relative&&scale>1&&follow&&!windowVideo&&!panning}
 function followCursor(m){
  if(!trackPointer()||gesture?.two||![m.x,m.y].every(v=>Number.isFinite(v)&&v>=0&&v<=1))return;
  const vw=glass.clientWidth,vh=glass.clientHeight,w=Math.min(vw,vh*1.6)*scale;
@@ -432,66 +490,153 @@ $('follow').onclick=()=>{
 };
 function position(p){
  const r=screenBox.getBoundingClientRect();const px=(p.x-r.left)/r.width,py=(p.y-r.top)/r.height;
- if(!held&&(px<0||py<0||px>1||py>1))return false;
+ if(!r.width||!r.height||(!held&&(px<0||py<0||px>1||py>1)))return false;
  send({t:'point',x:clamp(px,0,1),y:clamp(py,0,1)});return true;
 }
 function click(button='left'){send({t:'button',button,down:true});send({t:'button',button,down:false})}
-function resetTouch(){
+function setPan(enabled){
+ panning=enabled;$('pan').classList.toggle('chosen',enabled);
+ $('pan').setAttribute('aria-pressed',String(enabled));
+}
+let wheelBurst;
+function cancelGesture(){
+ if(gesture?.frame)cancelAnimationFrame(gesture.frame);
+ clearTimeout(gesture?.stationary);
  clearTimeout(hold);if(held)send({t:'button',button:'left',down:false});held=false;
- pointers.clear();gesture=null;drag=false;$('drag').classList.remove('chosen');
+ gesture=null;wheelBurst=null;drag=false;$('drag').classList.remove('chosen');
+}
+function resetTouch(){
+ cancelGesture();pointers.clear();setPan(false);
 }
 function distance(){
- const [a,b]=pointers.values();return {d:Math.hypot(a.x-b.x,a.y-b.y),x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+ const [a,b]=pointers.values();return {a,b,d:Math.hypot(a.x-b.x,a.y-b.y),x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+}
+function detachFocus(){
+ windowRect=null;if(request==='focusWindow')finishRequest();
+}
+function scrollByTicks(g,dx,dy){
+ // Windows accepts 120 units per tick. Carry sub-unit movement across samples.
+ const u=(g.rx||0)+dx*120,v=(g.ry||0)+dy*120;
+ const h=Math.round(u),w=Math.round(v);
+ g.rx=u-h;g.ry=v-w;
+ if(!h&&!w)return;
+ if(!g.aimed){
+  if(!relative&&!position(g.start))return;
+  g.aimed=true;
+ }
+ send({t:'wheel',dx:h/120,dy:w/120});
+}
+function twoFinger(g,stationary=false){
+ if(gesture!==g||pointers.size!==2||g.blocked)return;
+ const q=distance(),base=g.start;
+ if(!g.kind){
+  // Touch events arrive one pointer at a time. A temporarily wider gap
+  // during a parallel swipe is not enough to classify it as a pinch.
+  const ax=q.a.x-base.a.x,ay=q.a.y-base.a.y,bx=q.b.x-base.b.x,by=q.b.y-base.b.y;
+  const a=Math.hypot(ax,ay),b=Math.hypot(bx,by);
+  const travel=Math.hypot(q.x-base.x,q.y-base.y),spread=Math.abs(q.d-base.d);
+  const both=Math.min(a,b)>=2;
+  const parallel=both&&ax*bx+ay*by>.5*a*b;
+  if(parallel&&travel>=5)g.kind='scroll';
+  else if(!parallel&&spread>=clamp(base.d*.05,8,16)&&spread>travel*1.25){
+   if(both||stationary&&spread>=18)g.kind='pinch';
+   else if(!g.stationary&&spread>=18){
+    g.stationary=setTimeout(()=>{g.stationary=null;twoFinger(g,true)},120);
+   }
+  }
+  if(!g.kind)return;
+  clearTimeout(g.stationary);
+ }
+ if(g.kind==='scroll'){
+  scrollByTicks(g,(g.last.x-q.x)/46,(q.y-g.last.y)/46);
+  g.last=q;return;
+ }
+ // Recompute from the original span so a clamp or asynchronous event
+ // cannot accumulate scale error. Keep the initial midpoint anchored.
+ const next=clamp(g.zoom*q.d/Math.max(1,base.d),1,5);
+ detachFocus();
+ x=g.cx-(g.cx-g.left)*next/g.zoom;y=g.cy-(g.cy-g.top)*next/g.zoom;
+ scale=next;layout();
 }
 glass.addEventListener('pointerdown',e=>{
- if(!started)return;e.preventDefault();glass.setPointerCapture(e.pointerId);
+ if(!started)return;e.preventDefault();
+ try{glass.setPointerCapture(e.pointerId)}catch{} // A cancelled pointer can already be gone.
  const p={x:e.clientX,y:e.clientY};pointers.set(e.pointerId,p);
- clearTimeout(hold);
- if(pointers.size===2){if(held){send({t:'button',button:'left',down:false});held=false}
- gesture={two:true,...distance()};return}
- if(pointers.size>2)return;
- gesture={origin:p,moved:false,fired:false};
+ clearTimeout(hold);wheelBurst=null;
+ if(pointers.size>2||gesture?.blocked){cancelGesture();gesture={two:true,blocked:true};return}
+ if(pointers.size===2){
+  cancelGesture();
+  const start=distance(),r=glass.getBoundingClientRect();
+  gesture={two:true,start,last:start,zoom:scale,left:x,top:y,
+   cx:start.x-r.left-r.width/2,cy:start.y-r.top-r.height/2};
+  return;
+ }
+ gesture={origin:p,moved:false,fired:false,pan:panning};
+ if(panning)return;
  if(drag){
  if(!relative&&!position(p))return resetTouch();
  held=true;send({t:'button',button:'left',down:true});
  }else hold=setTimeout(()=>{if(gesture&&!gesture.moved&&!gesture.two){gesture.fired=true;if(relative||position(p))click('right')}},500);
 });
 glass.addEventListener('pointermove',e=>{
- const old=pointers.get(e.pointerId);if(!old||!gesture)return;
+ const old=pointers.get(e.pointerId);if(!old||!gesture||gesture.blocked)return;
  const p={x:e.clientX,y:e.clientY};pointers.set(e.pointerId,p);
  if(pointers.size===2&&gesture.two){
- const q=distance(),ratio=q.d/Math.max(1,gesture.d);
- if(Math.abs(1-ratio)>.008||scale>1.01){
- const r=glass.getBoundingClientRect(),cx=gesture.x-r.left-r.width/2,cy=gesture.y-r.top-r.height/2;
- windowRect=null;if(request==='focusWindow')finishRequest();
- const next=clamp(scale*ratio,1,5);
- x=cx-(cx-x)*next/scale+q.x-gesture.x;y=cy-(cy-y)*next/scale+q.y-gesture.y;scale=next;layout();
- }else send({t:'wheel',dx:(gesture.x-q.x)/46,dy:(q.y-gesture.y)/46});
- gesture={...q,two:true};return
+  const g=gesture;
+  if(!g.frame)g.frame=requestAnimationFrame(()=>{g.frame=null;twoFinger(g)});
+  return;
  }
  if(gesture.two||pointers.size>1)return;
+ if(gesture.pan){detachFocus();x+=p.x-old.x;y+=p.y-old.y;layout();return}
+ const from=gesture.moved||held?old:gesture.origin;
  if(Math.hypot(p.x-gesture.origin.x,p.y-gesture.origin.y)>5){gesture.moved=true;clearTimeout(hold)}
+ if(!gesture.moved&&!held)return;
  if(relative){
   const time=performance.now(),ask=trackPointer()&&time-lastFollow>=40;
   if(ask)lastFollow=time;
-  send({t:'move',dx:(p.x-old.x)*2.4,dy:(p.y-old.y)*2.4,follow:ask||undefined});
+  send({t:'move',dx:(p.x-from.x)*2.4,dy:(p.y-from.y)*2.4,follow:ask||undefined});
  }
  else if(held||gesture.moved)position(p);
 });
 glass.addEventListener('pointerup',e=>{
  if(!gesture||!pointers.has(e.pointerId))return;
- clearTimeout(hold);pointers.delete(e.pointerId);
- if(!gesture.two&&!gesture.moved&&!gesture.fired&&!held&&(relative||position({x:e.clientX,y:e.clientY})))click(e.button===2?'right':'left');
- if(!pointers.size){
-  if(!gesture.two&&gesture.moved&&trackPointer())send({t:'move',dx:0,dy:0,follow:true});
-  resetTouch();
+ if(gesture.two){
+  if(!gesture.blocked)twoFinger(gesture);
+  pointers.delete(e.pointerId);cancelGesture();
+  if(pointers.size)gesture={two:true,blocked:true};
+  return;
  }
+ clearTimeout(hold);pointers.delete(e.pointerId);
+ const tap=!gesture.pan&&!gesture.moved&&!gesture.fired&&!held&&
+  Math.hypot(e.clientX-gesture.origin.x,e.clientY-gesture.origin.y)<=5;
+ if(tap&&(relative||position({x:e.clientX,y:e.clientY})))click(e.button===2?'right':'left');
+ if(gesture.moved&&trackPointer())send({t:'move',dx:0,dy:0,follow:true});
+ cancelGesture();
 });
-glass.addEventListener('pointercancel',resetTouch);
+function cancelPointer(e){
+ if(!pointers.delete(e.pointerId))return;
+ cancelGesture();
+ if(pointers.size)gesture={two:true,blocked:true};
+}
+glass.addEventListener('pointercancel',cancelPointer);
+glass.addEventListener('lostpointercapture',cancelPointer);
+for(const name of ['gesturestart','gesturechange','gestureend'])
+ glass.addEventListener(name,e=>e.preventDefault(),{passive:false});
 glass.addEventListener('contextmenu',e=>e.preventDefault());
-glass.addEventListener('wheel',e=>{e.preventDefault();send({t:'wheel',dy:-e.deltaY/100,dx:e.deltaX/100})},{passive:false});
+glass.addEventListener('wheel',e=>{
+ e.preventDefault();if(!started||gesture)return;
+ const now=performance.now();
+ if(!wheelBurst||now-wheelBurst.time>180)wheelBurst={start:{x:e.clientX,y:e.clientY}};
+ wheelBurst.time=now;
+ const unit=e.deltaMode===1?1/3:e.deltaMode===2?6:1/100;
+ scrollByTicks(wheelBurst,e.deltaX*unit,-e.deltaY*unit);
+},{passive:false});
 $('mode').onclick=()=>{resetTouch();relative=!relative;$('mode').textContent=relative?'Pad':'Touch';$('mode').classList.toggle('chosen',relative);toast(relative?'Trackpad · Swipe to move':'Touch · Tap where you want to click')};
-$('drag').onclick=()=>{drag=!drag;$('drag').classList.toggle('chosen',drag);if(drag)toast('Drag with your next swipe')};
+$('drag').onclick=()=>{const next=!drag;resetTouch();drag=next;$('drag').classList.toggle('chosen',drag);if(drag)toast('Drag with your next swipe')};
+$('pan').onclick=()=>{
+ const next=!panning&&scale>1;resetTouch();setPan(next);
+ if(next)toast('Move the view with one finger · Tap Pan again to control');
+};
 $('fit').onclick=fit;$('right').onclick=()=>{click('right');show('panel',false)};
 window.addEventListener('resize',viewport);
 function viewport(){

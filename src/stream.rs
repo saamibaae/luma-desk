@@ -171,6 +171,7 @@ struct Tracks {
     audio: Option<(Mid, Pt)>,
     control: Option<ChannelId>,
     frames: Option<ChannelId>,
+    sync: Option<ChannelId>,
 }
 
 struct Quality {
@@ -539,6 +540,12 @@ impl Session<'_> {
     fn message(&mut self, msg: &Value) -> Result<Option<Value>> {
         match msg["t"].as_str() {
             Some("ping") => return Ok(Some(json!({"t":"pong","id":msg["id"]}))),
+            Some("syncPing") => {
+                let recv = self.origin.elapsed().as_secs_f64() * 1000.0;
+                let id = msg["id"].as_f64().context("Invalid clock probe")?;
+                return Ok(Some(json!({"t":"syncPong","id":id,"recv":recv,
+                    "send":self.origin.elapsed().as_secs_f64()*1000.0})));
+            }
             Some("feedback") => self.metrics.feedback = Some(msg.clone()),
             Some("windowVideo") => {
                 let ctrl = self
@@ -574,6 +581,8 @@ impl Session<'_> {
                         self.ffmpeg,
                         self.controls.is_none(),
                         self.tracks.audio.is_some(),
+                        self.tracks.sync.is_some(),
+                        self.origin,
                     )
                     .unwrap_or_else(|e| self.audio.failed(e));
                 return Ok(Some(reply));
@@ -618,6 +627,19 @@ impl Session<'_> {
             Event::ChannelOpen(id, name) => {
                 let channel = rtc.channel(id).context("Data channel unavailable")?;
                 let config = channel.config().context("Missing DCEP configuration")?;
+                if name == "sync" {
+                    ensure!(
+                        self.tracks.sync.is_none()
+                            && !config.ordered
+                            && matches!(
+                                config.reliability,
+                                Reliability::MaxRetransmits { retransmits: 0 }
+                            ),
+                        "Expected one unordered live audio channel"
+                    );
+                    self.tracks.sync = Some(id);
+                    return Ok(true);
+                }
                 ensure!(
                     config.ordered && config.reliability == Reliability::Reliable,
                     "Reliable ordered data channels required"
@@ -633,6 +655,19 @@ impl Session<'_> {
                 }
             }
             Event::ChannelClose(id) if self.tracks.control == Some(id) => return Ok(false),
+            Event::ChannelClose(id) if self.tracks.sync == Some(id) => {
+                self.tracks.sync = None;
+                if let Some(control) = self.tracks.control {
+                    if self.audio.is_synchronized() {
+                        send(
+                            rtc,
+                            control,
+                            self.audio
+                                .failed(anyhow::anyhow!("Audio link closed. Reconnect to sync.")),
+                        )?;
+                    }
+                }
+            }
             Event::ChannelClose(id) if self.tracks.frames == Some(id) => {
                 self.tracks.frames = None;
                 self.framer.packet = None;
@@ -685,6 +720,7 @@ impl Session<'_> {
                 .as_f64()
                 .is_some_and(|v| v > 0. && v < actual * 0.65);
         let congested = pressure
+            || fb["audioGaps"].as_f64().is_some_and(|g| g > 0.03)
             || delivery_problem
             || loss.is_some_and(|v| v > 0.015)
             || rtt.is_some_and(|v| v > 55.)
@@ -801,6 +837,16 @@ impl Session<'_> {
         let ms = (now - self.origin).as_millis() as u64;
         if let Some((mid, pt)) = self.tracks.audio {
             match self.audio.poll(self.ffmpeg, self.origin) {
+                Ok(AudioOutput::Timed(block)) => {
+                    let mut channel = rtc
+                        .channel(self.tracks.sync.context("Audio channel missing")?)
+                        .context("Audio channel closed")?;
+                    // Five milliseconds per block. Never queue old sound behind a stalled link.
+                    if channel.buffered_amount() > 12 * 972 || !channel.write(true, &block)? {
+                        self.framer.pressure = true;
+                    }
+                    return Ok(true);
+                }
                 Ok(AudioOutput::Packet(wall, stamp, bytes)) => {
                     rtc.writer(mid).context("Audio sender unavailable")?.write(
                         pt,

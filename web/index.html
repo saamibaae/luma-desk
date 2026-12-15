@@ -1,4 +1,4 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#101514"><title>Luma Desk</title><link rel="icon" href="/logo.svg"><link rel="stylesheet" href="/style.css"><script defer src="/phone.js"></script></head>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#101514"><title>Luma Desk</title><link rel="icon" href="/logo.svg"><link rel="stylesheet" href="/style.css"><script defer src="/sync.js"></script><script defer src="/phone.js"></script></head>
 <body class="phone">
 <main id="lobby"><header><span class="brand"><img src="/logo.svg" alt="">Luma Desk</span><span class="pill online">Local Wi-Fi</span></header>
 <section class="intro"><div class="art" aria-hidden="true"><div class="monitor"></div><div class="air"></div><div class="device"></div></div>
@@ -10,7 +10,7 @@
 <div id="loading">Connecting securely…</div></div>
 <audio id="sound" playsinline muted></audio>
 <div id="dock">
-<button id="mode">Touch</button><button id="drag">Drag</button><button id="keyboard">Keys</button><button id="fit">Fit</button><button id="more">Controls</button><button id="end" class="danger">End</button>
+<button id="mode">Touch</button><button id="drag">Drag</button><button id="keyboard">Keys</button><button id="pan" aria-pressed="false" hidden>Pan</button><button id="fit">Fit</button><button id="more">Controls</button><button id="end" class="danger">End</button>
 </div>
 <div id="keypad" hidden>
 <div class="row strip" id="shortcuts"></div><div class="row"><input id="type" aria-label="Type on laptop" placeholder="Type on laptop" autocorrect="off" autocapitalize="off" spellcheck="false"><button id="enter">Enter</button><button id="closekeys">Done</button></div>
@@ -30,7 +30,7 @@
 <div><dt>Decode time</dt><dd id="decodeTime">—</dd></div>
 <div><dt id="queueLabel">Jitter buffer</dt><dd id="queueDepth">—</dd></div>
 <div><dt>Submitted</dt><dd id="submittedFps">—</dd></div>
-<div><dt>Audio buffer</dt><dd id="audioBuffer">—</dd></div>
+<div><dt id="audioLabel">Audio buffer</dt><dd id="audioBuffer">—</dd></div>
 </dl>
 <p id="metricNote"></p><p>Control RTT measures a message round trip. Use the desktop response test to measure tap-to-screen delay.</p>
 </details>
@@ -41,7 +41,8 @@
 <button id="audio" data-route="phone" aria-pressed="false">Phone</button>
 <button id="bothAudio" data-route="both" aria-pressed="false">Both</button>
 </div>
-<p id="audioNote" role="status">Choose Phone to mute the laptop temporarily, or Both to hear both devices.</p>
+<p id="audioNote" role="status">Phone temporarily mutes the laptop. Both automatically syncs playback using VB-CABLE.</p>
+<button id="directAudio" hidden>Play both without sync</button>
 <button id="tabSync" hidden>Sync a Chrome tab</button>
 <div id="syncSettings" hidden>
 <label class="row between" for="syncDelay">Laptop delay <output id="delayValue" for="syncDelay">50 ms</output></label>
@@ -63,6 +64,6 @@
 <h3>Clipboard</h3><textarea id="clip" placeholder="Text to copy between devices" rows="2"></textarea><div class="row wrap"><button id="getclip">Read laptop</button><button id="putclip">Send to laptop</button><button id="copyclip">Copy here</button></div>
 <h3>Power</h3><div id="power" class="row wrap"></div>
 <p>Lock or sleep ends access until the laptop is awake and unlocked again.</p>
-<div id="responseTools"><h3>Response test</h3><p>For a physical latency measurement, turn off Dark screen. Record your tap and the changing Windows color patch with a second camera in slow motion.</p><button id="latency">Start response test</button></div><h3>Gestures</h3><p>Tap to click, hold for a right click, and scroll with two fingers. Pinch to zoom. With zoom on, move two fingers to pan. Choose Drag to hold the left button for your next swipe. Tap Touch to switch to a relative trackpad.</p>
+<div id="responseTools"><h3>Response test</h3><p>For a physical latency measurement, turn off Dark screen. Record your tap and the changing Windows color patch with a second camera in slow motion.</p><button id="latency">Start response test</button></div><h3>Gestures</h3><p>Tap to click or hold for a right click. Swipe with two fingers to scroll at any zoom. Pinch to zoom. Tap Pan to move the zoomed view with one finger, then tap Pan again to control Windows. Choose Drag to hold the left button for your next swipe. Tap Touch to switch to a relative trackpad.</p>
 </div>
 <div id="testbar" hidden><button id="sample" class="primary">Tap to change color</button><button id="finish">Finish</button></div><div id="toast" hidden role="alert"></div></section></body></html>

@@ -20,9 +20,13 @@ A controlled network is still important. Nearby devices may see discovery traffi
 
 ## Audio routing
 
-Each new session starts with audio capture off. Phone and Both capture Windows system sound on the default playback device. Phone also requests a temporary system mute. Local sound may return when the session closes or when you change the playback device or volume.
+Each session starts on **Laptop** with audio capture off. **Phone** and **Play both without sync** capture the default Windows playback mix. Phone requests a temporary mute. System audio can include notifications and sound from other apps, even when you stream a single window.
 
-Optional tab sync stops Windows audio capture. An authenticated request creates a temporary loopback listener for one local dashboard, with an exact origin check and separate random values for both ends. An unused invitation expires after two minutes. Chrome requires a tab selection. The dashboard disables that tab's video track and forwards only the chosen audio through the existing paired session. This does not restrict the separate desktop capture. Stopping tab audio returns to laptop output without falling back to system capture. Do not share the dashboard, its status response or the tab invitation.
+**Both** lets the paired session temporarily change the default Windows console and multimedia playback device to **CABLE Input**. Luma Desk captures that virtual output, sends stereo PCM over the encrypted WebRTC data channel and plays a buffered copy on the previous physical speakers. It does not open the microphone or change the communications device selection. The [separate VB-CABLE driver](https://vb-audio.com/Cable/) requires administrator installation. See [audio setup](START-HERE.md#audio-timing).
+
+The routing helper watches the worker’s control pipe. When the pipe closes, including on worker exit, the helper tries to restore each output role still assigned to the cable. A user-selected output takes priority and ends sync. Windows routing uses an undocumented desktop interface, so compatibility can change. If power loss or a crash interrupts restoration, reselect your speakers in **Windows Settings → System → Sound** and check mute.
+
+Only **manual Chrome tab sync** uses the laptop dashboard. It stops Windows audio capture and opens a temporary loopback listener with an exact origin check and separate random values for both ends. An unused invitation expires after two minutes. Chrome requires tab selection. The dashboard disables that tab’s video track and sends only the chosen audio through the paired session. The separate desktop stream continues. Stopping tab audio returns to Laptop. Keep the dashboard, its status response and the tab invitation private.
 
 ## Reporting
 

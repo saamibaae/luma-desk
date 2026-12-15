@@ -6,6 +6,8 @@ mod http;
 mod identity;
 mod lan;
 mod listening;
+mod mirror;
+mod routing;
 mod sound;
 mod speakers;
 mod stream;
@@ -73,6 +75,10 @@ fn start() -> Result<()> {
     if lab() && has("--benchmark") {
         anyhow::bail!("Live desktop benchmarking is unavailable in lab mode")
     }
+    if has("--speaker-route") {
+        anyhow::ensure!(!lab(), "No routing in simulation");
+        return routing::serve();
+    }
     if has("--stream") {
         return worker::child();
     }
@@ -121,7 +127,13 @@ fn start() -> Result<()> {
 }
 fn main() {
     if let Err(e) = start() {
-        if lab() || has("--stream") || has("--check") || has("--benchmark") || has("--encoders") {
+        if lab()
+            || has("--speaker-route")
+            || has("--stream")
+            || has("--check")
+            || has("--benchmark")
+            || has("--encoders")
+        {
             eprintln!("{e:#}")
         } else {
             tray::error(&format!("{e:#}"))

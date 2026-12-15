@@ -125,7 +125,8 @@ async function main(){
    console.log('Synthetic soak',JSON.stringify({seconds:duration,decodeFps:fps,dropRatio:drop,submittedPerSecond:(b.submitted-a.submitted)/duration,finalSize:[b.width,b.height],codec:b.codec}));
    assert(fps>=58.5&&drop<.01,'Motion pass criteria missed');
  }
- await shot(p,'live');await p.locator('#more').click();await p.locator('#performance summary').click();
+ await shot(p,'live');await require('./gestures.cjs').testGestures(p);
+ await p.locator('#more').click();await p.locator('#performance summary').click();
  await p.waitForFunction(()=>['hostFps','phoneFps','phoneRate'].every(k=>Number(document.getElementById(k).textContent)>0));
  await p.waitForFunction(()=>stats.transport==='frames'||!video.requestVideoFrameCallback||parseInt(document.getElementById('submittedFps').textContent,10)>0);
  await shot(p,'controls');
@@ -141,12 +142,32 @@ async function main(){
  const a0=await audioStats();await pause(1600);const a1=await audioStats();
  console.log('Synthetic phone audio',a0,a1);
  assert(a1.packets-a0.packets>110&&a1.seconds-a0.seconds>1&&a1.energy>a0.energy);
- await p.locator('#bothAudio').click();await waitRoute('both');
- assert(await p.evaluate(()=>!sound.muted&&!sound.paused));
+ await p.evaluate(()=>{
+  const Native=window.AudioContext;
+  window.AudioContext=class extends Native {constructor(opts){super({...opts,sinkId:{type:'none'}})}};
+ });
+ await p.locator('#bothAudio').click();
+ await waitRoute('sync').catch(async error=>{
+  console.log('Sync failure',await p.evaluate(()=>[syncChannel?.readyState,syncPlayer?.state,$('audioNote').textContent]));
+  throw error;
+ });
+ assert(await p.evaluate(()=>sound.muted&&sound.paused&&$('tabSync').hidden&&$('syncSettings').hidden&&$('bothAudio').getAttribute('aria-pressed')==='true'));
+ await pause(4000);
+ const timed=await p.evaluate(()=>syncPlayer.metrics());
+ console.log('Automatic sync on silent output',timed);
+ assert(timed.played>600&&timed.played/timed.received>.90&&timed.late<timed.received*.04);
+ assert(!(await call('status')).tab);
  await p.locator('#laptopAudio').click();await waitRoute('laptop');
- assert(await p.evaluate(()=>sound.muted&&sound.paused));await pause(250);
+ assert(await p.evaluate(()=>!syncPlayer&&sound.muted&&sound.paused));await pause(250);
  const stopped=await audioStats();await pause(350);assert.equal((await audioStats()).packets,stopped.packets);
- await p.locator('#bothAudio').click();await waitRoute('both');
+ await p.evaluate(()=>{$('bothAudio').click();$('laptopAudio').click()});
+ await pause(700);assert(await p.evaluate(()=>!syncPlayer&&audioRoute==='laptop'&&$('directAudio').hidden));
+ await p.evaluate(()=>{
+  const saved=window.AudioContext;
+  try{window.AudioContext=undefined;$('bothAudio').click()}finally{window.AudioContext=saved}
+ });
+ await p.locator('#directAudio').click();await waitRoute('both');
+ assert(await p.evaluate(()=>!sound.muted&&!sound.paused));
  await pause(500);assert((await audioStats()).packets>stopped.packets);
  console.log('PASS laptop, phone, both, stop, and restart with simulated endpoint mute');
  await p.locator('#tabSync').click();await waitRoute('tab');
@@ -180,8 +201,13 @@ async function main(){
  console.log('PASS receiver counters, window framing, rotation and lab input isolation');
  await p.locator('#keyboard').click();await p.locator('#type').fill('test');
  await p.locator('#toast').waitFor();assert.match(await p.locator('#toast').innerText(),/disabled/);await p.locator('#closekeys').click();
+ await p.locator('#more').click();await p.locator('#bothAudio').click();await waitRoute('sync');
+ await p.evaluate(()=>message({data:JSON.stringify({t:'audio',route:'laptop',error:'Stale',request:audioRequest-1})}));
+ await p.waitForFunction(()=>syncPlayer?.metrics().played>30);
+ await p.locator('#close').click();
  }
  await p.locator('#end').click();await pause(550);
+ assert(await p.evaluate(()=>!pc&&!syncPlayer&&audioRoute==='laptop'));
  console.log('Cycle',i+1,'passed');
  }
  const travel={id:'lab-hotspot',ip:'127.0.0.2',personal:true,seconds:9};

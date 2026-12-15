@@ -40,10 +40,10 @@ Open the bookmark, tap **Connect** and approve the passkey using Face ID or your
 | To do this | Use this control |
 |---|---|
 | Move and click | Tap the desktop directly. Hold for right click. Use **Touch** to switch to a relative trackpad. |
-| Drag or scroll | Choose **Drag** and swipe once. Scroll with two fingers at normal zoom. |
-| Inspect small text | Pinch to zoom. Pan with two fingers. **Fit** restores the full desktop. |
+| Drag or scroll | Choose **Drag** and swipe once. Move two fingers together to scroll at any zoom. **Touch** scrolls under your fingers. **Pad** scrolls at the mouse pointer. |
+| Inspect small text | Pinch around the spot you want to enlarge. Tap **Pan** and move the view with one finger. Tap **Pan** again to resume control or **Fit** to restore the full desktop. |
 | Type or send shortcuts | Open **Keys**. Tap a modifier and the next key, or use a physical keyboard. Some system shortcuts stay on iOS. |
-| Choose where sound plays | Under **Controls → Audio output**, choose **Laptop**, **Phone** or **Both**. See [audio timing](#audio-timing) for YouTube. |
+| Choose where sound plays | Under **Controls → Audio output**, choose **Laptop**, **Phone** or **Both**. See [audio timing](#audio-timing) for automatic sync setup and alternatives. |
 | Darken the panel | Choose **Controls → Dark screen**. This requests a black local overlay excluded from capture. Tap it again to restore. |
 | Recover a dark or stalled display | Choose **Controls → Wake display** to ask Windows to light the panel once. A sleeping or locked PC still needs local attention. |
 | Tune picture quality | Leave **Auto** on initially. The target starts at 1920 × 1200 and 60 FPS, then adapts up to 2880 × 1800. Select 1920 × 1200 to cap it there. |
@@ -60,18 +60,26 @@ Connecting from a new browser, clearing site data or losing the passkey requires
 
 ## Audio timing
 
-Every session starts on **Laptop**. No audio encoder runs while you use this setting. **Phone** sends system sound to the paired browser and temporarily mutes the default Windows output. **Both** keeps Windows playback and sends the same sound to the phone. It can take a few moments for the browser's audio buffer to settle. The phone can still sound slightly late because its audio has to cross the network.
+Every session starts on **Laptop** with audio capture off. **Phone** sends Windows sound to your phone and temporarily mutes the laptop. When you leave Phone, Luma Desk restores the mute setting unless you changed the volume or mute yourself. Some drivers also silence captured audio when muted. If that happens, try **Both**.
 
-For a YouTube video in desktop Chrome, you can delay just that tab on the laptop to match the phone.
+### Automatic playback on both devices
 
-1. Choose **Both → Sync a Chrome tab** on the phone. This pauses system audio streaming and opens a two-minute window to select the tab.
+1. For automatic sync, download the standard Windows [VB-Audio VB-CABLE](https://vb-audio.com/Cable/) package. This optional driver is [separately licensed donationware](https://vb-audio.com/Services/licensing.htm). Luma Desk does not include or install it. Extract it, run its setup as administrator and restart Windows once as the vendor instructs.
+2. In **Windows Settings → System → Sound**, select your usual physical speakers as the default output. Use stereo at 48 kHz on the speakers and cable when available. Leave the player’s output set to **Default** in Volume mixer.
+3. On the phone choose **Controls → Audio output → Both**. You can keep the laptop dashboard closed. Luma Desk measures the clock difference and corrects drift automatically. No slider adjustment is needed.
+
+Luma Desk temporarily routes Windows’ default media and console output to **CABLE Input**. It buffers that sound and plays it on the original speakers and the phone. Apps pinned to another device can bypass sync. Both outputs can trail the picture by roughly 100 ms plus hardware latency. Bluetooth can add an uneven delay, so an exact match is not guaranteed.
+
+Choose **Laptop** or end the session to restore normal playback. Selecting a different Windows output also ends sync and keeps your choice. After a power loss or crash, check mute and reselect your usual speakers in Windows Sound if the cable is still selected.
+
+### If automatic sync is unavailable
+
+Tap **Play both without sync** to keep normal laptop playback and stream audio to the phone. The phone may sound slightly later. For a YouTube video in desktop Chrome, you can optionally adjust that tab’s timing manually.
+
+1. Choose **Sync a Chrome tab** on the phone. This pauses system audio streaming and opens a two-minute window to select the tab.
 2. Open **Luma Desk Switch → Open settings** on the laptop. Click **Share tab audio** in desktop Chrome. Select your YouTube tab with audio enabled. The Chrome picker requests video too. Luma Desk disables that tab video track and continues its existing desktop stream separately.
-3. Keep the settings tab open. Start with **50 ms**. If you hear the phone second, raise **Laptop delay**. If you hear the laptop second, lower it. Use the plus and minus buttons for single milliseconds. The phone remembers this setting. Recheck after changing audio output devices, especially Bluetooth.
-4. Choose **Stop tab sync** or stop sharing in Chrome to return to **Laptop**. Closing the dashboard also ends tab audio. Other apps keep playing locally. Regular **Phone** and **Both** work with the laptop settings tab closed.
-
-The slider adjusts sound on the laptop only. It leaves video timing alone. This is manual alignment for one tab, so an exact match can drift as Wi-Fi or device buffering changes. **Performance → Audio buffer** shows the receiver's recent average jitter buffer time when available. It excludes speaker output and other delays.
-
-When you leave **Phone**, Luma Desk restores the mute it applied unless something else changed the endpoint volume or mute. It leaves a pre-existing mute alone. If Windows, the tray app or the audio driver crashes, check Windows mute manually. If your driver also silences the phone when the laptop is muted, use **Both**. Changing Windows audio devices may require selecting **Laptop** and enabling audio again.
+3. Keep the dashboard open for manual tab sync. Raise **Laptop delay** if you hear the phone second, or lower it if you hear the laptop second. The phone remembers this setting.
+4. Choose **Stop tab sync**, stop sharing in Chrome or close the dashboard to return to **Laptop**. Other apps keep playing locally.
 
 ## If something does not work
 

@@ -113,6 +113,8 @@ fn asset(path: &str, admin: bool) -> Result<Reply> {
         ("/admin.js", true) => ("text/javascript", include_str!("../web/admin.js")),
         ("/tab.js", true) => ("text/javascript", include_str!("../web/tab.js")),
         ("/", false) => ("text/html", include_str!("../web/index.html")),
+        ("/sync.js", false) => ("text/javascript", include_str!("../web/sync.js")),
+        ("/sync-player.js", false) => ("text/javascript", include_str!("../web/sync-player.js")),
         ("/phone.js", false) => ("text/javascript", include_str!("../web/phone.js")),
         ("/style.css", _) => ("text/css", include_str!("../web/style.css")),
         ("/logo.svg", _) => ("image/svg+xml", include_str!("../web/logo.svg")),
