@@ -22,6 +22,17 @@ After pairing, you can close the browser on the computer. Open **Luma Desk Switc
 - **Open settings** opens the laptop browser for network selection, pairing or revocation. **Close** closes only the switch.
 - **Ctrl + Alt + F11** disconnects a phone but leaves the host available. To stay offline after sign-in, leave automatic startup off.
 
+## Away from home
+
+Pair at home first. When both devices are with you, connect them through a password-protected personal hotspot that you control, where permitted. One option is connecting the laptop to your iPhone Personal Hotspot. The laptop must see a Windows Private IPv4 connection and the phone must be able to reach it. Some hotspot configurations block local device communication or multicast name discovery. Do not classify campus, hotel or other shared Wi-Fi as Private.
+
+1. Open **Luma Desk Switch → Open settings**. If the host is stopped, choose **Start and open settings**.
+2. In **Personal hotspot**, choose your own connection. Check the displayed network carefully. Windows can check its Private classification. You confirm ownership.
+3. Select the ownership checkbox, then **Use hotspot for 2 hours**. Use the same bookmark and passkey in the same iPhone Chrome profile. No new pairing or certificate installation is available in travel mode.
+4. Choose **End travel access** when done. The two-hour limit, host restart, observed network loss or the emergency shortcut also end travel access. Your home selection stays saved. Merely ending a phone session allows you to reconnect within the remaining time.
+
+This mode requires both devices to be on the same local network. It cannot reach a computer left at home from campus. Never accept a certificate warning or leave an unlocked laptop unattended in public. If you do not see the hotspot, check the Private network selection and local device permissions. Do not open the firewall to Public networks.
+
 ## Everyday use from bed
 
 Open the bookmark, tap **Connect** and approve the passkey using Face ID or your device passcode. Rotate to landscape. Windows needs to stay unlocked. The app leaves your existing sleep settings alone.
@@ -36,7 +47,12 @@ Open the bookmark, tap **Connect** and approve the passkey using Face ID or your
 | Darken the panel | Choose **Controls → Dark screen**. This requests a black local overlay excluded from capture. Tap it again to restore. |
 | Recover a dark or stalled display | Choose **Controls → Wake display** to ask Windows to light the panel once. A sleeping or locked PC still needs local attention. |
 | Tune picture quality | Leave **Auto** on initially. The target starts at 1920 × 1200 and 60 FPS, then adapts up to 2880 × 1800. Select 1920 × 1200 to cap it there. |
+| Inspect the stream | Expand **Controls → Performance**. The laptop rate counts frames sent. The phone rate uses decoded, rendered or submitted frames as labeled. A dash means the browser lacks that metric. |
+| Read a small window | Use **Focus window** to zoom the full desktop, then **Fit** to reset. **Follow pointer** works in zoomed Pad mode. |
+| Capture one window | Bring the window to the front and choose **Stream window**. Use **Show desktop** to return. The switch discards the previous capture. No automatic desktop fallback occurs in window mode. |
 | Stop immediately | Tap **End**, press **Ctrl + Alt + F11** on the laptop or use **Disconnect phone** from the tray. |
+
+**Stream window is a view option for your own paired browser.** It requires FFmpeg gfxcapture and a visible application on your primary display. The host keeps keyboard and mouse actions dependent on the selected window being in front. Keep it visible and unobstructed for clicking. Closing or minimizing it can end the session. Audio, clipboard and power actions remain system-wide. A paired user can choose Show desktop at any time. This mode does not isolate another user.
 
 **Dark screen is visual only.** It does not cut power to the panel, lock Windows, guarantee a hidden pointer or block local input. Windows and graphics drivers can wake the panel or stop rendering while it is off. Test it in person first. If the phone also turns black, turn off Dark screen or disconnect locally. Protected content, administrator prompts and the lock screen are outside the supported desktop.
 
@@ -52,7 +68,7 @@ Connecting from a new browser, clearing site data or losing the passkey requires
 
 ## Check real performance
 
-The number marked **control RTT** measures a message round trip. To include capture, encode, Wi-Fi, decoding and display, turn off Dark screen and choose **Controls → Start response test**. Film your finger and the remote colored rectangle together using a second camera at 240 FPS or higher. Count from first contact to the rectangle changing color. Each 240 FPS video frame represents about 4.17 ms. Repeat in your usual spot, including at least 100 taps for a useful median and 95th percentile. The patch ends after 90 seconds or on disconnect.
+The number marked **Control RTT** measures a message round trip. To include capture, encode, Wi-Fi, decoding and display, turn off Dark screen and choose **Controls → Start response test**. Film your finger and the remote colored rectangle together using a second camera at 240 FPS or higher. Count from first contact to the rectangle changing color. Each 240 FPS video frame represents about 4.17 ms. Repeat in your usual spot, including at least 100 taps for a useful median and 95th percentile. The patch ends after 90 seconds or on disconnect.
 
 Before relying on the setup, try streaming motion for 30 minutes, check the frame rate, disconnect and rejoin after the screen timeout, try the emergency shortcut, and check operation with the router's internet uplink unavailable. Real iPhone performance, physical display behavior and end-to-end latency need confirmation on your devices.
 

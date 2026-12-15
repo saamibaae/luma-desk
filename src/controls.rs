@@ -1,5 +1,6 @@
 //! Controls for a single authenticated, interactive user session. No input
 //! hooks, shell command strings, stored clipboard contents, or access to secure desktops.
+use crate::framing::{self, Target};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -49,6 +50,8 @@ pub struct Controls {
     curtain: Option<Overlay>,
     latency: Option<Overlay>,
     pending: Option<Confirmation>,
+    selected: Option<Target>,
+    outside: bool,
 }
 
 impl Controls {
@@ -61,6 +64,8 @@ impl Controls {
             curtain: None,
             latency: None,
             pending: None,
+            selected: None,
+            outside: false,
         })
     }
 
@@ -72,7 +77,20 @@ impl Controls {
         if let Some(c) = &self.latency {
             c.heartbeat.store(unlocked, Ordering::Release);
         }
-        unlocked
+        unlocked && self.selected.is_none_or(|target| target.bounds().is_ok())
+    }
+
+    pub fn window_source(&mut self, on: bool) -> Result<Option<usize>> {
+        ensure!(self.is_unlocked(), "Unlock Windows or reconnect first");
+        let target = if on {
+            Some(Target::foreground()?)
+        } else {
+            None
+        };
+        self.release();
+        self.outside = false;
+        self.selected = target;
+        Ok(target.map(|t| t.handle))
     }
 
     fn release(&mut self) {
@@ -87,12 +105,37 @@ impl Controls {
 
     pub fn handle(&mut self, msg: &Value) -> Result<Option<Value>> {
         ensure!(self.is_unlocked(), "Unlock Windows locally first");
-        match string(msg, "t")? {
+        let event = string(msg, "t")?;
+        if let Some(window) = self.selected {
+            match event {
+                "button" if msg["down"] == true => {
+                    if self.outside {
+                        return Ok(None);
+                    }
+                    window.accepts_input(true)?;
+                }
+                "wheel" => window.accepts_input(true)?,
+                "key" if msg["down"] == true => window.accepts_input(false)?,
+                "text" | "point" | "move" => window.accepts_input(false)?,
+                "launch" | "latency" | "focusWindow" => bail!("Show desktop first"),
+                _ => {}
+            }
+        }
+        match event {
+            "focusWindow" => return Ok(Some(Target::foreground()?.bounds()?.focus())),
             "point" => {
-                let x = absolute(number(msg, "x")?)?;
-                let y = absolute(number(msg, "y")?)?;
+                let (mut x, mut y) = (number(msg, "x")?, number(msg, "y")?);
+                if let Some(window) = self.selected {
+                    self.outside = true;
+                    let Ok(mapped) = window.bounds()?.map_point(x, y) else {
+                        return Ok(None);
+                    };
+                    (x, y) = mapped;
+                }
+                let (x, y) = (absolute(x)?, absolute(y)?);
                 self.remainder = [0.; 2];
                 send(&[mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, x, y, 0)])?;
+                self.outside = false;
             }
             "move" => {
                 let dx = number(msg, "dx")?.clamp(-8192., 8192.);
@@ -101,6 +144,10 @@ impl Controls {
                 let y = accumulate(&mut self.remainder[1], dy);
                 if x != 0 || y != 0 {
                     send(&[mouse(MOUSEEVENTF_MOVE, x, y, 0)])?;
+                }
+                self.outside = false;
+                if msg["follow"] == true && self.selected.is_none() {
+                    return Ok(framing::cursor());
                 }
             }
             "button" => {

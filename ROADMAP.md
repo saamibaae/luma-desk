@@ -1,6 +1,6 @@
-# What to improve next
+# Inspiration and remaining work
 
-**First priority** — find out whether a slow tap comes from the host, Wi-Fi or phone. Keep the current browser-only, home-network connection and avoid adding an always-running desktop UI. These proposals come from a review of project documentation. No other remote desktop project's implementation was imported.
+Version 0.2 adds a receiver statistics panel, cursor follow, a separate window capture source, adaptive Wi-Fi recovery and an optional Intel encoder path. The projects below informed those choices. Their source code was not imported. Keep browser-only access, local transport and low idle use as constraints for future changes.
 
 | Reference | What the project describes | What to try in Luma Desk |
 | --- | --- | --- |
@@ -11,11 +11,11 @@
 | [Sunshine](https://github.com/SunshineStream/Sunshine) and [Moonlight Web Stream](https://github.com/MrCreativ3001/moonlight-web-stream) | GPU encoding across AMD, Intel and NVIDIA, plus a browser client for the streaming host | Add an encoder compatibility check and test Intel Quick Sync. Keep one local host and the existing direct browser path. |
 | [QtRemoteDesktop](https://github.com/spygg/QtRemoteDesktop) | Monitor selection, clipboard exchange and streaming fallbacks | Support non-16:10 and multiple displays before adding clipboard or file features. Luma Desk already handles explicit text transfers. |
 
-## Suggested experiments
+## Validation and follow-up experiments
 
-1. **Separate network, decode and presentation measurements.** In [phone.js](web/phone.js), count incoming WebCodecs bytes and dropped frames directly. Its current Mbps display uses the host's send rate. Do not infer data channel loss from unrelated RTP counters. Record frame submissions separately from decoded frames. Compare both with the host's encode rate in [stream.rs](src/stream.rs). Keep measurements local and discard them after a session.
+1. **Separate network, decode and presentation measurements.** In [phone.js](web/phone.js), count incoming WebCodecs bytes and dropped frames directly. Compare those receiver counters with the host send rate under controlled packet loss. Do not infer data channel loss from unrelated RTP counters. Record frame submissions separately from decoded frames. Compare both with the host's encode rate in [stream.rs](src/stream.rs). Keep measurements local and discard them after a session.
 2. **Keep touches responsive under load.** The regular video path is a WebRTC track. The fallback carries encoded frames over an ordered reliable data channel. Compare that fallback with a lower-resolution WebRTC track under congestion. Keep clicks and keystrokes reliable. Track queue age and make recovery wait for a decodable frame. Check that bitrate drops before resolution and that quality returns when the connection stabilizes.
-3. **Make small text easier on a phone.** Let a zoomed trackpad follow the cursor at the edge of the viewport. Test taps, drags, rotations and the on-screen keyboard. Check that the existing Fit action always restores the whole desktop. Preserve direct touch and manual pan.
+3. **Make small text easier on a phone.** Test the zoomed trackpad at the edge of the viewport on a physical phone. Test taps, drags, rotations and the on-screen keyboard. Check that the existing Fit action always restores the whole desktop. Preserve direct touch and manual pan.
 4. **Test physical screen-off behavior separately.** Connect after the Windows display timeout with the machine awake, then try a drag and a reconnect. Compare that with Dark screen. Keep any future virtual display driver optional and require a local recovery path for unplug, crash and disconnect.
 
 ## How to judge progress

@@ -62,87 +62,169 @@ function first(){
  if(started)return;
  started=true;clearTimeout(timer);show('loading',false);layout();
 }
+let rawBytes=0,rawDrops=0,stamp=null,epoch=0,sample={};
 function playback(){
+ const current=pc;
  if(video.requestVideoFrameCallback){
- const callback=(_now,meta)=>{if(!pc)return;shown=meta.presentedFrames;first();frameMonitor=video.requestVideoFrameCallback(callback)};
- frameMonitor=video.requestVideoFrameCallback(callback);
- }else video.onplaying=first;
+  const callback=(_now,meta)=>{
+   if(pc!==current)return;
+   if(stats.transport!=='frames'){shown=meta.presentedFrames;first()}
+   frameMonitor=video.requestVideoFrameCallback(callback);
+  };
+  frameMonitor=video.requestVideoFrameCallback(callback);
+ }else video.onplaying=()=>{if(pc===current&&stats.transport!=='frames')first()};
 }
 function noDecoder(){
  if(!webcodecs)return;
  webcodecs=false;resetDecoder();config();toast('Switching to the browser’s video track');
 }
 function resetDecoder(){
- if(decode&&decode.state!=='closed')decode.close();decode=null;waiting=true;parts=[];length=0;codecId='';
+ if(decode&&decode.state!=='closed')decode.close();
+ decode=null;waiting=true;parts=[];length=0;codecId='';stamp=null;
 }
 function receiveFrame(event){
- if(!webcodecs)return;
+ if(!webcodecs||stats.transport!=='frames')return;
  try{
- const a=new Uint8Array(event.data),f=a[0],ts=new DataView(event.data).getUint32(1)*1000;
- if(f&1){parts=[];length=0}
- if((length+=a.length-5)>4194304)throw Error('Frame too large');
- parts.push(a.subarray(5));if(!(f&2))return;
- const key=!!(f&4);
- if(!key&&(waiting||!decode||decode.decodeQueueSize>3)){waiting=true;return}
- const data=new Uint8Array(length);let offset=0;for(const p of parts){data.set(p,offset);offset+=p.length}
- if(key){
- const i=data.findIndex((b,j)=>b===1&&data[j-1]===0&&data[j-2]===0&&(data[j+1]&31)===7);
- if(i<0)return;
- const codec='avc1.'+[...data.slice(i+2,i+5)].map(b=>b.toString(16).padStart(2,'0')).join('');
- if(!decode||codec!==codecId){
- resetDecoder();codecId=codec;
- decode=new VideoDecoder({output:frame=>{
- try{
- if(canvas.width!==frame.displayWidth||canvas.height!==frame.displayHeight){canvas.width=frame.displayWidth;canvas.height=frame.displayHeight}
- ctx.drawImage(frame,0,0);decoded++;show('canvas',true);show('video',false);first();
- }finally{frame.close()}},error:noDecoder});
- decode.configure({codec,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});
- }
- waiting=false;
- }
- decode.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:ts,data}));
+  const a=new Uint8Array(event.data),f=a[0],ts=new DataView(event.data).getUint32(1)*1000;
+  rawBytes+=a.length-5; // Exclude the per-chunk framing header, even for discarded video.
+  if(f&1){
+   if(parts.length){rawDrops++;waiting=true}
+   parts=[];length=0;stamp=ts;
+  }
+  if(stamp!==ts){waiting=true;if(f&2)rawDrops++;return}
+  if((length+=a.length-5)>4194304)throw Error('Frame too large');
+  parts.push(a.subarray(5));if(!(f&2))return;
+  const key=!!(f&4),chunks=parts;
+  parts=[];stamp=null;
+  if(!key&&(waiting||!decode||decode.decodeQueueSize>3)){rawDrops++;waiting=true;return}
+  const data=new Uint8Array(length);let offset=0;
+  for(const p of chunks){data.set(p,offset);offset+=p.length}
+  if(key){
+   const i=data.findIndex((b,j)=>b===1&&data[j-1]===0&&data[j-2]===0&&(data[j+1]&31)===7);
+   if(i<0){rawDrops++;waiting=true;return}
+   const codec='avc1.'+[...data.slice(i+2,i+5)].map(b=>b.toString(16).padStart(2,'0')).join('');
+   if(!decode||codec!==codecId){
+    resetDecoder();codecId=codec;
+    const decoder=new VideoDecoder({
+     output:frame=>{
+      try{
+       if(decoder!==decode||stats.transport!=='frames')return;
+       if(canvas.width!==frame.displayWidth||canvas.height!==frame.displayHeight){
+        canvas.width=frame.displayWidth;canvas.height=frame.displayHeight;
+       }
+       ctx.drawImage(frame,0,0);decoded++;
+       if(canvas.hidden){show('canvas',true);show('video',false)}
+       first();
+      }finally{frame.close()}
+     },
+     error:()=>{if(decoder===decode)noDecoder()}
+    });
+    decode=decoder;
+    decode.configure({codec,optimizeForLatency:true,hardwareAcceleration:'prefer-hardware'});
+   }
+   waiting=false;
+  }
+  decode.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:ts,data}));
  }catch{noDecoder()}
+}
+const format=(v,digits=0,unit='')=>Number.isFinite(v)?v.toFixed(digits)+unit:'—';
+function renderMetrics(){
+ const raw=stats.transport==='frames';
+ const size=stats.width?stats.width+' × '+stats.height:'';
+ $('stats').textContent=[size,format(sample.submitted??sample.fps,0,' FPS'),format(ping||null,0,' ms RTT')].filter(Boolean).join(' · ');
+ $('details').textContent=[stats.encoder,stats.codec?.toUpperCase(),raw?'WebCodecs':'WebRTC video',format(sample.actualMbps,1,' Mbps received'),stats.limited?'Receiver limit':''].filter(Boolean).join(' · ');
+ if($('panel').hidden||!$('performance').open)return;
+ const values={
+  hostFps:format(stats.fps),phoneFps:format(sample.fps),
+  submittedFps:format(sample.submitted,0,' FPS'),
+  hostRate:format(stats.actualMbps,1),phoneRate:format(sample.actualMbps,1),
+  phoneMetric:'Phone · '+(sample.counter||'decoded'),controlRtt:format(ping||null,0,' ms'),
+  dropLabel:raw?'Frames skipped':'Frame drops',frameDrops:format(sample.drops),
+  packetLoss:format(sample.loss*100,2,'%'),jitter:format(sample.jitter,1,' ms'),
+  decodeTime:format(sample.decode,1,' ms'),queueLabel:raw?'Decode queue':'Jitter buffer',
+  queueDepth:raw?format(sample.queue,0,' frames'):format(sample.buffer,1,' ms'),
+  metricNote:raw?'Video rates and skips cover the last second. Queue counts pending decode requests. A dash means unavailable.':
+    'Submitted counts frames the browser sent for display in the last second. Decode and buffer times are per-frame averages. A dash means unavailable.'
+ };
+ for(const [id,value] of Object.entries(values))if($(id).textContent!==value)$(id).textContent=value;
+}
+$('performance').ontoggle=renderMetrics;
+function resetMetrics(){
+ previous=null;sample={};epoch++;
+ renderMetrics();
+}
+function delta(value,last){
+ if(Number.isFinite(value)&&Number.isFinite(last)&&value>=last)return value-last;
+}
+function averageMs(total,last,count){
+ if(count>0)return 1000*delta(total,last)/count;
 }
 async function report(){
  if(!pc||ch?.readyState!=='open')return;
- if(performance.now()-lastPong>8500){end("The laptop stopped responding. Check Wi-Fi and reconnect.");return} const current=pc;
- try{
- const all=await current.getStats();if(pc!==current)return;
- let r={};all.forEach(s=>{if(s.type==='inbound-rtp'&&s.kind==='video')r=s});
- const raw=stats.transport==='frames';
- const now={time:performance.now(),n:raw?decoded:(r.framesRendered??(shown||r.framesDecoded||0)),lost:r.packetsLost||0,got:r.packetsReceived||0,dropped:r.framesDropped||0,bytes:r.bytesReceived||0};
- const last=previous;previous=now;
- if(last){
- const dt=(now.time-last.time)/1000,delta=now.n-last.n,lost=Math.max(0,now.lost-last.lost),drops=now.dropped-last.dropped;
- const fps=Math.max(0,Math.round(delta/dt)),actualMbps=raw?stats.actualMbps:(now.bytes-last.bytes)*8/1e6/dt;
- const loss=lost/Math.max(1,now.got-last.got+lost);
- send({t:'feedback',fps,actualMbps,loss,rtt:ping||undefined,dropped:Math.max(0,drops)/Math.max(1,delta+drops)});
- $('stats').textContent=(stats.width?stats.width+' × '+stats.height+' · ':'')+fps+' FPS · '+(ping?Math.round(ping)+' ms control RTT':'measuring');
- $('details').textContent=[stats.encoder,stats.codec?.toUpperCase(),raw?'WebCodecs':'WebRTC video',(actualMbps||0).toFixed(1)+' Mbps',stats.limited?'Receiver limit':''].filter(Boolean).join(' · ');
- }
+ if(performance.now()-lastPong>8500){end("The laptop stopped responding. Check Wi-Fi and reconnect.");return}
+ const current=pc,generation=epoch,raw=stats.transport==='frames';
  send({t:'ping',id:performance.now()});
- }catch{}
+ if(!stats.transport)return;
+ try{
+  let r={};
+  if(!raw){
+   const all=await current.getStats();
+   if(pc!==current||generation!==epoch||ch?.readyState!=='open')return;
+   all.forEach(s=>{if(s.type==='inbound-rtp'&&(s.kind||s.mediaType)==='video')r=s});
+  }
+  const counter=raw||Number.isFinite(r.framesDecoded)?'decoded':
+    Number.isFinite(r.framesRendered)?'rendered':'submitted';
+  const n=raw?decoded:(r.framesDecoded??r.framesRendered??(video.requestVideoFrameCallback?shown:undefined));
+  const now={time:performance.now(),id:r.id,n,counter,lost:r.packetsLost,got:r.packetsReceived,
+   shown:!raw&&video.requestVideoFrameCallback?shown:undefined,
+   dropped:raw?rawDrops:r.framesDropped,bytes:raw?rawBytes:r.bytesReceived,
+   decoded:r.framesDecoded,decodeTime:r.totalDecodeTime,bufferTime:r.jitterBufferDelay,emitted:r.jitterBufferEmittedCount};
+  const last=previous;previous=now;
+  if(!last||now.id!==last.id||counter!==last.counter){sample={};renderMetrics();return}
+  const dt=(now.time-last.time)/1000;
+  if(dt<=0)return;
+  const count=delta(n,last.n),drops=delta(now.dropped,last.dropped);
+  const lost=Math.max(0,now.lost-last.lost),got=delta(now.got,last.got);
+  const loss=lost/Math.max(1,got+lost),dropped=drops/Math.max(1,count+drops);
+  const fps=Math.round(count/dt),actualMbps=delta(now.bytes,last.bytes)*8/1e6/dt;
+  const submitted=Math.round(delta(now.shown,last.shown)/dt);
+  sample={fps,counter,submitted:Number.isFinite(submitted)?submitted:undefined,actualMbps,drops,loss,jitter:r.jitter*1000,queue:decode?.decodeQueueSize,
+   decode:averageMs(now.decodeTime,last.decodeTime,delta(now.decoded,last.decoded)),
+   buffer:averageMs(now.bufferTime,last.bufferTime,delta(now.emitted,last.emitted))};
+  const message={t:'feedback',rtt:ping||undefined};
+  for(const [name,value] of Object.entries({fps,submitted,actualMbps,loss,dropped}))if(Number.isFinite(value))message[name]=value;
+  send(message);renderMetrics();
+ }catch{} // A transient stats failure must not stop the control heartbeat.
 }
 function message(e){
  const m=JSON.parse(e.data);
  switch(m.t){
- case 'error':toast(m.message||'Action unavailable');break;
+ case 'error':if(request)finishRequest();toast(m.message||'Action unavailable');break;
+ case 'cursor':followCursor(m);break;
+ case 'windowRect':if(request==='focusWindow')frameWindow(m);break;
+ case 'windowVideo':setWindowVideo(m.on===true);break;
  case 'latency':testMode(m.active);break; case 'wake':toast('Display wake requested');break; case 'pong':lastPong=performance.now();ping=performance.now()-m.id;break;
  case 'clipboard':$('clip').value=m.text;toast('Laptop text loaded');break;
  case 'confirm':if(confirm('Confirm '+m.action+' on the laptop? You will lose this connection.'))send({t:'system',action:m.action,nonce:m.nonce,confirm:true});break;
  case 'dark':$('dark').classList.toggle('chosen',m.on);break;
  case 'audio':$('audio').classList.toggle('chosen',m.enabled);break;
  case 'stream':case 'stats':
- if(stats.transport!==m.transport)previous=null;
+ {
+ const switched=stats.transport!==m.transport;
+ if(switched){
+  resetDecoder();
+  if(m.transport==='rtp'){show('canvas',false);show('video',true)}
+ }
  stats=m;
- if(m.transport==='rtp'){show('canvas',false);show('video',true);if(decode)resetDecoder()}
+ if(switched||m.t==='stream')resetMetrics();
+ }
  break;
  }
 }
 async function connect(grant){
  show('lobby',false);show('session',true);show('loading',true);show('video',true);show('canvas',false);
  $('loading').textContent='Connecting securely…';layout();
- previous=null;stats={};ping=0;decoded=shown=0;started=false;
+ stats={};ping=0;decoded=shown=rawBytes=rawDrops=0;started=false;resetMetrics();
  webcodecs=typeof VideoDecoder==='function'&&typeof EncodedVideoChunk==='function';
  const p=pc=new RTCPeerConnection({iceServers:[],bundlePolicy:'max-bundle'});
  timer=setTimeout(()=>end('No video yet. Verify Windows is unlocked and this network allows devices to communicate.'),20000);
@@ -156,9 +238,9 @@ async function connect(grant){
  p.onconnectionstatechange=()=>{if(pc===p&&['failed','closed'].includes(p.connectionState))end('Connection ended. Check Wi-Fi and reconnect.')};
  p.addTransceiver('video',{direction:'recvonly'});p.addTransceiver('audio',{direction:'recvonly'});
  ch=p.createDataChannel('control');
- frames=p.createDataChannel('frames');frames.binaryType='arraybuffer';frames.onmessage=receiveFrame;
- ch.onmessage=message;
- ch.onopen=()=>{lastPong=performance.now();config();send({t:'ping',id:performance.now()});feedback=setInterval(report,1000);$('loading').textContent='Starting video…'};
+ frames=p.createDataChannel('frames');frames.binaryType='arraybuffer';frames.onmessage=e=>{if(pc===p)receiveFrame(e)};
+ ch.onmessage=e=>{if(pc===p)message(e)};
+ ch.onopen=()=>{if(pc!==p)return;lastPong=performance.now();config();send({t:'ping',id:performance.now()});feedback=setInterval(report,1000);$('loading').textContent='Starting video…'};
  ch.onclose=()=>{if(p===pc)end('Session ended on the laptop.')};
  await p.setLocalDescription(await p.createOffer());
  const remote=await api('offer',{grant,sdp:p.localDescription.sdp});if(p!==pc)return;
@@ -173,12 +255,12 @@ function end(reason=''){
  for(const id of ['session','panel','keypad','toast'])show(id,false);
  for(const id of ['dark','audio'])$(id).classList.remove('chosen');
  $('clip').value='';$('type').value='';show('lobby',true);$('reason').textContent=reason;$('connect').disabled=false;
- resetTouch();fit();
+ setWindowVideo(false);
 }
 window.addEventListener('pagehide',()=>{if(pc)end()});
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&pc)end('Disconnected when Chrome went into the background.')});
 $('end').onclick=()=>end();$('quality').onchange=$('codec').onchange=config;
-$('more').onclick=()=>show('panel',true);$('close').onclick=()=>show('panel',false);
+$('more').onclick=()=>{show('panel',true);renderMetrics()};$('close').onclick=()=>show('panel',false);
 $('audio').onclick=async()=>{
  const enabled=!$('audio').classList.contains('chosen');
  if(enabled){sound.muted=false;sound.play().catch(()=>toast('Tap audio again to allow playback'))}
@@ -205,15 +287,83 @@ const glass=$('glass'),screenBox=$('screen');
 let scale=1,x=0,y=0,relative=false,drag=false,held=false,hold,gesture;
 const pointers=new Map();
 const clamp=(v,min,max)=>Math.min(max,Math.max(min,v));
+let windowRect=null,windowVideo=false,follow=true,lastFollow=0,request='',requestTimer;
 function layout(){
  if(!pc&&$('session').hidden)return;
- const w=Math.min(glass.clientWidth,glass.clientHeight*1.6);
- screenBox.style.width=w+'px';screenBox.style.height=w/1.6+'px';
- const maxX=Math.max(0,(w*scale-glass.clientWidth)/2),maxY=Math.max(0,(w*scale/1.6-glass.clientHeight)/2);
+ const vw=glass.clientWidth,vh=glass.clientHeight,w=Math.min(vw,vh*1.6),h=w/1.6;
+ if(!w||!h)return;
+ screenBox.style.width=w+'px';screenBox.style.height=h+'px';
+ if(windowRect){
+  // Keep the entire rectangle in view on rotation and keyboard resize.
+  const r=windowRect;
+  scale=clamp(Math.min((vw-12)/(r.w*w),(vh-12)/(r.h*h)),1,5);
+  x=(.5-r.x-r.w/2)*w*scale;y=(.5-r.y-r.h/2)*h*scale;
+ }
+ const maxX=Math.max(0,(w*scale-vw)/2),maxY=Math.max(0,(h*scale-vh)/2);
  x=clamp(x,-maxX,maxX);y=clamp(y,-maxY,maxY);
  screenBox.style.transform='translate('+x+'px,'+y+'px) scale('+scale+')';
 }
-function fit(){scale=1;x=y=0;layout()}
+function fit(){
+ if(request==='focusWindow')finishRequest();
+ windowRect=null;scale=1;x=y=0;layout();
+}
+function finishRequest(){
+ clearTimeout(requestTimer);request='';
+ $('windowVideo').disabled=$('focusWindow').disabled=false;
+ $('windowVideo').textContent=windowVideo?'Show desktop':'Stream window';
+}
+function requestView(kind){
+ if(request||ch?.readyState!=='open')return;
+ request=kind;
+ $('windowVideo').disabled=$('focusWindow').disabled=true;
+ if(kind==='windowVideo'){
+  $('windowVideo').textContent=windowVideo?'Starting desktop…':'Starting window…';
+  send({t:kind,on:!windowVideo});
+ }else send({t:kind});
+ requestTimer=setTimeout(()=>{
+  finishRequest();
+  if(kind==='windowVideo')end('Video switch timed out. Reconnect to the desktop.');
+  else toast('The active window is unavailable');
+ },kind==='windowVideo'?20000:4000);
+}
+function frameWindow(r){
+ finishRequest();
+ if(windowVideo||![r.x,r.y,r.w,r.h].every(Number.isFinite)||
+    r.x<0||r.y<0||r.w<=0||r.h<=0||r.x+r.w>1.00001||r.y+r.h>1.00001){
+  toast('The active window is unavailable');return;
+ }
+ resetTouch();windowRect=r;show('panel',false);layout();
+ toast('Window in view · Fit restores the desktop');
+}
+function setWindowVideo(on){
+ windowVideo=on;finishRequest();resetTouch();fit();
+ for(const id of ['viewTools','launchTools','responseTools'])show(id,!on);
+ $('windowVideo').classList.toggle('chosen',on);
+ $('windowNote').textContent=on?
+  'Streaming one window. Keep it in front to use the mouse and keyboard. Audio and system actions still affect Windows. Closing or minimizing this window ends the session.':
+  'Shares the active window. Input and audio still affect Windows. Closing or minimizing the window ends the session.';
+ if(pc){
+  show('panel',false);
+  toast(on?'Streaming one window · Audio is system-wide':'Sharing the desktop');
+ }
+}
+function trackPointer(){return relative&&scale>1&&follow&&!windowVideo}
+function followCursor(m){
+ if(!trackPointer()||gesture?.two||![m.x,m.y].every(v=>Number.isFinite(v)&&v>=0&&v<=1))return;
+ const vw=glass.clientWidth,vh=glass.clientHeight,w=Math.min(vw,vh*1.6)*scale;
+ // Pan only at the edge, using Windows' reported position after pointer acceleration.
+ const dx=(m.x-.5)*w,dy=(m.y-.5)*w/1.6;
+ const u=clamp(x+dx,-vw*.38,vw*.38)-(x+dx),v=clamp(y+dy,-vh*.38,vh*.38)-(y+dy);
+ if((Math.abs(u)>.5&&w>vw)||(Math.abs(v)>.5&&w/1.6>vh)){
+  windowRect=null;x+=u;y+=v;layout();
+ }
+}
+$('focusWindow').onclick=()=>requestView('focusWindow');
+$('windowVideo').onclick=()=>requestView('windowVideo');
+$('follow').onclick=()=>{
+ follow=!follow;
+ $('follow').classList.toggle('chosen',follow);$('follow').setAttribute('aria-pressed',String(follow));
+};
 function position(p){
  const r=screenBox.getBoundingClientRect();const px=(p.x-r.left)/r.width,py=(p.y-r.top)/r.height;
  if(!held&&(px<0||py<0||px>1||py>1))return false;
@@ -247,6 +397,7 @@ glass.addEventListener('pointermove',e=>{
  const q=distance(),ratio=q.d/Math.max(1,gesture.d);
  if(Math.abs(1-ratio)>.008||scale>1.01){
  const r=glass.getBoundingClientRect(),cx=gesture.x-r.left-r.width/2,cy=gesture.y-r.top-r.height/2;
+ windowRect=null;if(request==='focusWindow')finishRequest();
  const next=clamp(scale*ratio,1,5);
  x=cx-(cx-x)*next/scale+q.x-gesture.x;y=cy-(cy-y)*next/scale+q.y-gesture.y;scale=next;layout();
  }else send({t:'wheel',dx:(gesture.x-q.x)/46,dy:(q.y-gesture.y)/46});
@@ -254,14 +405,21 @@ glass.addEventListener('pointermove',e=>{
  }
  if(gesture.two||pointers.size>1)return;
  if(Math.hypot(p.x-gesture.origin.x,p.y-gesture.origin.y)>5){gesture.moved=true;clearTimeout(hold)}
- if(relative)send({t:'move',dx:(p.x-old.x)*2.4,dy:(p.y-old.y)*2.4});
+ if(relative){
+  const time=performance.now(),ask=trackPointer()&&time-lastFollow>=40;
+  if(ask)lastFollow=time;
+  send({t:'move',dx:(p.x-old.x)*2.4,dy:(p.y-old.y)*2.4,follow:ask||undefined});
+ }
  else if(held||gesture.moved)position(p);
 });
 glass.addEventListener('pointerup',e=>{
  if(!gesture||!pointers.has(e.pointerId))return;
  clearTimeout(hold);pointers.delete(e.pointerId);
  if(!gesture.two&&!gesture.moved&&!gesture.fired&&!held&&(relative||position({x:e.clientX,y:e.clientY})))click(e.button===2?'right':'left');
- if(!pointers.size)resetTouch();
+ if(!pointers.size){
+  if(!gesture.two&&gesture.moved&&trackPointer())send({t:'move',dx:0,dy:0,follow:true});
+  resetTouch();
+ }
 });
 glass.addEventListener('pointercancel',resetTouch);
 glass.addEventListener('contextmenu',e=>e.preventDefault());
@@ -269,7 +427,7 @@ glass.addEventListener('wheel',e=>{e.preventDefault();send({t:'wheel',dy:-e.delt
 $('mode').onclick=()=>{resetTouch();relative=!relative;$('mode').textContent=relative?'Pad':'Touch';$('mode').classList.toggle('chosen',relative);toast(relative?'Trackpad · Swipe to move':'Touch · Tap where you want to click')};
 $('drag').onclick=()=>{drag=!drag;$('drag').classList.toggle('chosen',drag);if(drag)toast('Drag with your next swipe')};
 $('fit').onclick=fit;$('right').onclick=()=>{click('right');show('panel',false)};
-window.addEventListener('resize',layout);
+window.addEventListener('resize',viewport);
 function viewport(){
  const vv=window.visualViewport;
  if(vv){$('session').style.height=vv.height+'px';$('session').style.top=vv.offsetTop+'px'}

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
 mod controls;
+mod framing;
 mod http;
 mod identity;
 mod lan;
@@ -72,6 +73,9 @@ fn start() -> Result<()> {
     if has("--stream") {
         return worker::child();
     }
+    if has("--encoders") {
+        return video::encoder_report(&worker::ffmpeg()?);
+    }
     if has("--benchmark") {
         return video::benchmark(&worker::ffmpeg()?);
     }
@@ -114,7 +118,7 @@ fn start() -> Result<()> {
 }
 fn main() {
     if let Err(e) = start() {
-        if lab() || has("--stream") || has("--check") || has("--benchmark") {
+        if lab() || has("--stream") || has("--check") || has("--benchmark") || has("--encoders") {
             eprintln!("{e:#}")
         } else {
             tray::error(&format!("{e:#}"))

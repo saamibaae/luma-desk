@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::VecDeque,
     io::{self, BufRead, BufReader, Read},
+    num::NonZeroUsize,
     path::Path,
     process::{Child, Command, Stdio},
     sync::{mpsc, Arc, Mutex, TryLockError},
@@ -15,6 +16,14 @@ use std::{
 const STARTUP: Duration = Duration::from_secs(4);
 const MAX_AU: usize = 4 * 1024 * 1024;
 const QUEUE_SIZE: usize = 3;
+
+/// Encoder fallback may change the hardware, never the capture target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Desktop,
+    Window(NonZeroUsize),
+    Synthetic,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Format {
@@ -69,13 +78,13 @@ impl Format {
 
     fn encoders(self) -> &'static [&'static str] {
         if self.hevc {
-            &["hevc_amf", "hevc_nvenc"]
+            &["hevc_amf", "hevc_nvenc", "hevc_qsv"]
         } else {
-            &["h264_amf", "h264_nvenc", "libx264"]
+            &["h264_amf", "h264_nvenc", "h264_qsv", "libx264"]
         }
     }
 
-    fn command(self, ffmpeg: &Path, encoder: &str, synthetic: bool) -> Command {
+    fn command(self, ffmpeg: &Path, encoder: &str, source: Source) -> Command {
         let Self {
             width,
             height,
@@ -95,33 +104,30 @@ impl Format {
             .stderr(Stdio::piped())
             .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats"]);
 
-        if synthetic {
-            cmd.args([
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("testsrc2=size={width}x{height}:rate=60"),
-            ]);
-        } else {
+        let input = match source {
+            Source::Synthetic => format!("testsrc2=size={width}x{height}:rate=60"),
+            // Fixed canvas and centered aspect fit even if the window is resized.
+            // Keep the local capture indicator visible. Never match by title.
+            Source::Window(hwnd) => format!(
+                "gfxcapture=hwnd={hwnd}:capture_border=1:display_border=1:width={width}:height={height}:resize_mode=scale_aspect:max_framerate=60:dup_frames=1:output_fmt=bgra"
+            ),
             // Idle pictures still advance the IDR interval and stall watchdog.
             // Suppress padding at the encoder, never discard reference frames.
-            cmd.args([
-                "-f",
-                "lavfi",
-                "-i",
-                "ddagrab=output_idx=0:framerate=60:draw_mouse=1:dup_frames=1",
-            ]);
-        }
+            Source::Desktop => "ddagrab=output_idx=0:framerate=60:draw_mouse=1:dup_frames=1".to_owned(),
+        };
+        cmd.args(["-f", "lavfi", "-i", &input]);
 
         let amd = encoder.ends_with("_amf");
-        let filter = if synthetic {
+        let intel = encoder.ends_with("_qsv");
+        let filter = if source == Source::Synthetic {
             // Pacing at the encoder input avoids FFmpeg's initial -re burst.
             "format=nv12,realtime=limit=0.030".to_owned()
         } else if amd {
             // Keep the capture and scaled frame on the Radeon display adapter.
             format!("vpp_amf=w={width}:h={height}:format=nv12")
         } else {
-            // The laptop's NVENC device does not own its internal panel.
+            // NVENC/QSV can run on a different adapter from the display.
+            // Feed NV12 in system memory instead of sharing adapter-bound surfaces.
             format!("hwdownload,format=bgra,scale={width}:{height}:flags=fast_bilinear,format=nv12")
         };
         cmd.args(["-vf", &format!("{filter},settb=1/60,setpts=N")])
@@ -181,6 +187,24 @@ impl Format {
                 "-forced-idr",
                 "1",
             ]);
+        } else if intel {
+            cmd.args([
+                "-preset",
+                "veryfast",
+                "-async_depth",
+                "1",
+                "-aud",
+                "1",
+                "-forced_idr",
+                "1",
+                "-idr_interval",
+                "0",
+            ]);
+            if hevc {
+                cmd.args(["-gpb", "0", "-tier", "main"]);
+            } else {
+                cmd.args(["-look_ahead", "0", "-repeat_pps", "1"]);
+            }
         } else {
             cmd.args([
                 "-preset",
@@ -199,11 +223,18 @@ impl Format {
             "baseline"
         };
         let rate = format!("{mbps}M");
+        // Quick Sync uses integer Media SDK levels and selects VBR when
+        // the target is below the peak. Avoid encoding filler on static frames.
+        let (level, target) = if intel {
+            (level.replace('.', ""), format!("{}k", mbps * 950))
+        } else {
+            (level.to_owned(), rate.clone())
+        };
         cmd.args([
             "-profile:v",
             profile,
             "-level:v",
-            level,
+            &level,
             "-bf",
             "0",
             "-g",
@@ -212,7 +243,7 @@ impl Format {
         .args(["-force_key_frames", "expr:gte(n,n_forced*30)"])
         .args([
             "-b:v",
-            &rate,
+            &target,
             "-maxrate",
             &rate,
             "-bufsize",
@@ -329,7 +360,28 @@ pub struct Video {
 impl Video {
     /// Call on the setup thread. A failed replacement never touches the old encoder.
     pub fn start(ffmpeg: &Path, width: u32, height: u32, mbps: u32, codec: &str) -> Result<Self> {
-        Self::open(ffmpeg, Format::new(width, height, mbps, codec)?, false)
+        Self::open(
+            ffmpeg,
+            Format::new(width, height, mbps, codec)?,
+            Source::Desktop,
+        )
+    }
+
+    /// Only the selected window may be captured. Zero means "unspecified" to FFmpeg.
+    pub fn window(
+        ffmpeg: &Path,
+        width: u32,
+        height: u32,
+        mbps: u32,
+        codec: &str,
+        hwnd: usize,
+    ) -> Result<Self> {
+        let handle = NonZeroUsize::new(hwnd).context("Select a window before starting capture")?;
+        Self::open(
+            ffmpeg,
+            Format::new(width, height, mbps, codec)?,
+            Source::Window(handle),
+        )
     }
 
     /// Explicit test pattern. All fallback encoders also use the synthetic input.
@@ -340,21 +392,27 @@ impl Video {
         mbps: u32,
         codec: &str,
     ) -> Result<Self> {
-        Self::open(ffmpeg, Format::new(width, height, mbps, codec)?, true)
+        Self::open(
+            ffmpeg,
+            Format::new(width, height, mbps, codec)?,
+            Source::Synthetic,
+        )
     }
 
-    fn open(ffmpeg: &Path, format: Format, synthetic: bool) -> Result<Self> {
+    fn open(ffmpeg: &Path, format: Format, source: Source) -> Result<Self> {
         let mut failures = Vec::new();
         for &encoder in format.encoders() {
             match Self::launch(
-                format.command(ffmpeg, encoder, synthetic),
+                format.command(ffmpeg, encoder, source),
                 encoder,
                 format.hevc,
             ) {
                 Ok(video) => return Ok(video),
                 Err(err) => {
                     let fault = format!("{err:#}");
-                    if fault.contains("Desktop duplication access denied") {
+                    if source == Source::Desktop
+                        && fault.contains("Desktop duplication access denied")
+                    {
                         bail!(
                             "Windows denied desktop capture. Check that your desktop is unlocked."
                         );
@@ -466,11 +524,14 @@ impl Drop for Video {
     }
 }
 
-/// Records only aggregate timing and size. No video goes to disk or the network.
-pub fn benchmark(ffmpeg: &Path) -> Result<()> {
-    println!("Testing desktop capture and H.264 at 1920x1200, 60 fps, 25 Mbps...");
-    let begin = Instant::now();
-    let mut video = Video::start(ffmpeg, 1920, 1200, 25, "h264")?;
+/// Measure aggregate timing and size, without writing frames to disk or the network.
+fn measure(
+    mut video: Video,
+    hevc: bool,
+    begin: Instant,
+    samples: usize,
+    deadline: Duration,
+) -> Result<String> {
     let startup = begin.elapsed();
     let mut frames = 0;
     let mut bytes = 0;
@@ -478,11 +539,8 @@ pub fn benchmark(ffmpeg: &Path) -> Result<()> {
     let mut first = None;
     let mut last = Instant::now();
     let mut intervals = Vec::new();
-    while frames < 181 {
-        ensure!(
-            begin.elapsed() < Duration::from_secs(25),
-            "Capture benchmark timed out"
-        );
+    while frames < samples {
+        ensure!(begin.elapsed() < deadline, "Video measurement timed out");
         if let Some(frame) = video.try_frame()? {
             let now = Instant::now();
             if first.is_none() {
@@ -493,7 +551,7 @@ pub fn benchmark(ffmpeg: &Path) -> Result<()> {
             last = now;
             frames += 1;
             bytes += frame.len();
-            idrs += usize::from(is_idr(&frame, false)?);
+            idrs += usize::from(is_idr(&frame, hevc)?);
         } else {
             thread::sleep(Duration::from_millis(1));
         }
@@ -506,19 +564,118 @@ pub fn benchmark(ffmpeg: &Path) -> Result<()> {
         .lock()
         .map_err(|_| anyhow::anyhow!("Frame queue failed"))?
         .dropped;
-    println!(
-        "{} | startup {} ms | {} access units | {} IDR | {:.2} fps | p95 interval {:.1} ms | {:.2} Mbps | {} dropped",
-        video.encoder(), startup.as_millis(), frames, idrs, (frames - 1) as f64 / elapsed,
-        p95.as_secs_f64() * 1000.0, bytes as f64 * 8.0 / elapsed / 1_000_000.0, dropped
-    );
-    println!("This measures host output cadence. Static screens can repeat. Phone rendering and latency need a connected phone.");
     ensure!(idrs >= 2, "Periodic keyframes missing");
+    Ok(format!(
+        "startup {} ms | {} access units | {} IDR | {:.2} fps | p95 interval {:.1} ms | {:.2} Mbps | {} dropped",
+        startup.as_millis(), frames, idrs, (frames - 1) as f64 / elapsed,
+        p95.as_secs_f64() * 1000.0, bytes as f64 * 8.0 / elapsed / 1_000_000.0, dropped
+    ))
+}
+
+pub fn benchmark(ffmpeg: &Path) -> Result<()> {
+    println!("Testing desktop capture and H.264 at 1920x1200, 60 fps, 25 Mbps...");
+    let begin = Instant::now();
+    let video = Video::start(ffmpeg, 1920, 1200, 25, "h264")?;
+    let encoder = video.encoder;
+    let stats = measure(video, false, begin, 181, Duration::from_secs(25))?;
+    println!("{encoder} | {stats}");
+    println!("This measures host output cadence. Static screens can repeat. Phone rendering and latency need a connected phone.");
+    Ok(())
+}
+
+/// Explicit CLI diagnostic. Test every encoder in isolation, with no fallback,
+/// capture, network, or permanent change to encoder selection.
+pub fn encoder_report(ffmpeg: &Path) -> Result<()> {
+    println!("Synthetic video only | 1920x1200 | 60 fps target | 25 Mbps peak");
+    let mut avc_ok = false;
+    for codec in ["h264", "hevc"] {
+        let format = Format::new(1920, 1200, 25, codec)?;
+        for &encoder in format.encoders() {
+            let begin = Instant::now();
+            let cmd = format.command(ffmpeg, encoder, Source::Synthetic);
+            let result = Video::launch(cmd, encoder, format.hevc).and_then(|video| {
+                measure(
+                    video,
+                    format.hevc,
+                    begin,
+                    61,
+                    STARTUP + Duration::from_secs(2),
+                )
+            });
+            match result {
+                Ok(stats) => {
+                    avc_ok |= !format.hevc;
+                    println!("{encoder:12} | OK | {stats}");
+                }
+                Err(err) => println!("{encoder:12} | Unavailable | {err:#}"),
+            }
+        }
+    }
+    println!("OK means the encoder produced framed video with periodic IDRs. Desktop capture, network and phone playback are separate tests.");
+    ensure!(avc_ok, "No H.264 encoder passed the synthetic test");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires interactive Windows and FFmpeg gfxcapture"]
+    fn isolated_window_video() -> Result<()> {
+        use std::ptr::{null, null_mut};
+        use windows_sys::{core::w, Win32::UI::WindowsAndMessaging::*};
+        let ffmpeg = crate::worker::ffmpeg()?;
+        // Create our own non-activating test card. Never select the foreground
+        // window or the full display, and never save or transmit any frames.
+        let h = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Luma Desk window test"),
+                WS_POPUP | WS_DISABLED,
+                0,
+                0,
+                384,
+                256,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        ensure!(!h.is_null(), "Cannot create window test card");
+        unsafe {
+            SetWindowPos(
+                h,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
+        let hwnd = h as usize;
+        let task = thread::spawn(move || -> Result<String> {
+            let t = Instant::now();
+            let source = Video::window(&ffmpeg, 1920, 1200, 25, "h264", hwnd)?;
+            measure(source, false, t, 61, Duration::from_secs(22))
+        });
+        unsafe {
+            let mut msg = MSG::default();
+            while !task.is_finished() {
+                while PeekMessageW(&mut msg, h, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+            DestroyWindow(h);
+        }
+        println!("{}", task.join().unwrap()?);
+        Ok(())
+    }
 
     #[test]
     fn capture_levels_match_the_sixty_fps_ladder() {
@@ -542,7 +699,7 @@ mod tests {
         for codec in ["h264", "hevc"] {
             let format = Format::new(1728, 1080, 12, codec).unwrap();
             for encoder in format.encoders() {
-                let cmd = format.command(Path::new("ffmpeg.exe"), encoder, true);
+                let cmd = format.command(Path::new("ffmpeg.exe"), encoder, Source::Synthetic);
                 let args = cmd
                     .get_args()
                     .map(|s| s.to_string_lossy())
@@ -550,7 +707,70 @@ mod tests {
                     .join(" ");
                 assert!(args.contains("testsrc2="));
                 assert!(!args.contains("ddagrab"));
+                assert!(!args.contains("gfxcapture"));
                 assert!(!args.contains("://"));
+            }
+        }
+    }
+
+    #[test]
+    fn window_fallback_never_captures_another_source() {
+        let ffmpeg = Path::new("ffmpeg.exe");
+        let source = Source::Window(NonZeroUsize::new(424242).unwrap());
+        for codec in ["h264", "hevc"] {
+            let format = Format::new(1920, 1200, 25, codec).unwrap();
+            for encoder in format.encoders() {
+                let cmd = format.command(ffmpeg, encoder, source);
+                let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+                let inputs: Vec<_> = args
+                    .windows(2)
+                    .filter(|a| a[0] == "-i")
+                    .map(|a| a[1])
+                    .collect();
+                assert_eq!(inputs, ["gfxcapture=hwnd=424242:capture_border=1:display_border=1:width=1920:height=1200:resize_mode=scale_aspect:max_framerate=60:dup_frames=1:output_fmt=bgra"]);
+                assert!(!args.iter().any(|s| s.contains("ddagrab")));
+            }
+        }
+        let err = Video::window(ffmpeg, 1920, 1200, 25, "h264", 0)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("Select a window"));
+    }
+
+    #[test]
+    fn quick_sync_preserves_fallback_order_and_low_delay_profiles() {
+        let avc = Format::new(1920, 1200, 25, "h264").unwrap();
+        let hevc = Format::new(2880, 1800, 40, "hevc").unwrap();
+        assert_eq!(
+            avc.encoders(),
+            ["h264_amf", "h264_nvenc", "h264_qsv", "libx264"]
+        );
+        assert_eq!(hevc.encoders(), ["hevc_amf", "hevc_nvenc", "hevc_qsv"]);
+        for (format, encoder, profile, level) in [
+            (avc, "h264_qsv", "baseline", "50"),
+            (hevc, "hevc_qsv", "main", "51"),
+        ] {
+            let cmd = format.command(Path::new("ffmpeg.exe"), encoder, Source::Desktop);
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+            let option = |key: &str| args.windows(2).find(|a| a[0] == key).map(|a| a[1]);
+            assert_eq!(option("-c:v"), Some(encoder));
+            assert_eq!(option("-profile:v"), Some(profile));
+            assert_eq!(option("-level:v"), Some(level));
+            assert_eq!(option("-async_depth"), Some("1"));
+            assert_eq!(option("-bf"), Some("0"));
+            assert_eq!(option("-aud"), Some("1"));
+            assert_eq!(option("-forced_idr"), Some("1"));
+            assert_eq!(option("-idr_interval"), Some("0"));
+            assert!(option("-vf").unwrap().contains("format=nv12,settb=1/60"));
+            if format.hevc {
+                assert_eq!(option("-tier"), Some("main"));
+                assert_eq!(option("-gpb"), Some("0"));
+                assert_eq!(option("-look_ahead"), None);
+            } else {
+                assert_eq!(option("-look_ahead"), Some("0"));
+                assert_eq!(option("-repeat_pps"), Some("1"));
+                assert_eq!(option("-b:v"), Some("23750k"));
+                assert_eq!(option("-maxrate"), Some("25M"));
             }
         }
     }
@@ -560,7 +780,7 @@ mod tests {
         for codec in ["h264", "hevc"] {
             let format = Format::new(1920, 1200, 25, codec).unwrap();
             for encoder in format.encoders() {
-                let cmd = format.command(Path::new("ffmpeg.exe"), encoder, false);
+                let cmd = format.command(Path::new("ffmpeg.exe"), encoder, Source::Desktop);
                 let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
                 assert!(args
                     .iter()

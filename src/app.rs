@@ -14,14 +14,61 @@ use serde_json::{json, Value};
 use std::{
     net::Ipv4Addr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
+
+const TRAVEL_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+struct Travel {
+    lan: Lan,
+    until: Instant,
+    // Dropping the only sender immediately wakes the one-shot expiry task.
+    _cancel: mpsc::Sender<()>,
+}
+
+fn travel_network(nets: Vec<Lan>, home: Option<&str>, paired: bool, v: &Value) -> Result<Lan> {
+    let home = home.context("Save your home network first")?;
+    ensure!(paired, "Pair your browser at home first");
+    ensure!(
+        v["personal"] == true,
+        "Confirm this is your personal hotspot"
+    );
+    let id = field(v, "id")?;
+    let ip: Ipv4Addr = field(v, "ip")?.parse()?;
+    ensure!(id != home, "Use your normal connection at home");
+    // Never bind an address shared by two profiles or silently follow DHCP.
+    let mut choices = nets.into_iter().filter(|l| l.ip == ip);
+    let target = choices.next().context("Reconnect your Private hotspot")?;
+    ensure!(
+        choices.next().is_none() && target.id == id,
+        "Select the current hotspot address"
+    );
+    Ok(target)
+}
+
+fn travel_duration(v: &Value, test: bool) -> Duration {
+    if test {
+        if let Some(seconds @ 1..=10) = v["seconds"].as_u64() {
+            return Duration::from_secs(seconds);
+        }
+    }
+    TRAVEL_LIMIT
+}
+
+impl Travel {
+    fn valid(&self, now: Instant, available: &[Lan]) -> bool {
+        let mut entries = available.iter().filter(|l| l.ip == self.lan.ip);
+        now < self.until && entries.next() == Some(&self.lan) && entries.next().is_none()
+    }
+}
 
 struct Hosting {
     lan: Lan,
     _tls: Server,
     _mdns: Option<Advert>,
-    _boot: Server,
+    _boot: Option<Server>,
 }
 struct Pending {
     credential: PasskeyCredential,
@@ -40,8 +87,18 @@ struct Access {
 struct State {
     identity: Identity,
     hosting: Option<Hosting>,
+    travel: Option<Travel>,
+    paused: bool,
     access: Access,
     notice: String,
+}
+impl State {
+    fn halt(&mut self) {
+        self.access = Access::default();
+        self.hosting = None;
+        self.travel = None;
+        tray::status(false, false);
+    }
 }
 pub struct App {
     pub host: String,
@@ -77,12 +134,20 @@ fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 }
 fn networks() -> Result<Vec<Lan>> {
     if lab() {
-        Ok(vec![Lan {
-            id: "lab".into(),
-            name: "Loopback test".into(),
-            ip: Ipv4Addr::LOCALHOST,
-            bits: 8,
-        }])
+        Ok(vec![
+            Lan {
+                id: "lab".into(),
+                name: "Loopback test".into(),
+                ip: Ipv4Addr::LOCALHOST,
+                bits: 8,
+            },
+            Lan {
+                id: "lab-hotspot".into(),
+                name: "Personal hotspot test".into(),
+                ip: Ipv4Addr::new(127, 0, 0, 2),
+                bits: 8,
+            },
+        ])
     } else {
         lan::networks()
     }
@@ -102,6 +167,8 @@ impl App {
             state: Mutex::new(State {
                 identity: id,
                 hosting: None,
+                travel: None,
+                paused: false,
                 access: Access::default(),
                 notice: String::new(),
             }),
@@ -111,11 +178,28 @@ impl App {
         let Ok(mut st) = self.state.lock() else {
             return;
         };
+        self.refresh_locked(&mut st);
+    }
+    fn refresh_locked(self: &Arc<Self>, st: &mut State) {
+        if st.paused {
+            return;
+        }
         let result = (|| -> Result<()> {
             let Some(id) = st.identity.profile.clone() else {
                 return Ok(());
             };
-            let net = networks()?.into_iter().find(|l| l.id == id);
+            let nets = networks()?;
+            if st
+                .travel
+                .as_ref()
+                .is_some_and(|t| !t.valid(Instant::now(), &nets))
+            {
+                st.halt();
+            }
+            let net = match &st.travel {
+                Some(t) => Some(t.lan.clone()),
+                None => nets.into_iter().find(|l| l.id == id),
+            };
             if st.hosting.as_ref().map(|h| &h.lan) == net.as_ref() && net.is_some() {
                 return Ok(());
             }
@@ -124,7 +208,11 @@ impl App {
             tray::status(false, false);
             let l = net.context("Waiting for the selected Private network")?;
             let tls = http::listen(self.clone(), HTTPS, Some(l.clone()))?;
-            let boot = http::listen(self.clone(), BOOT, Some(l.clone()))?;
+            let boot = if st.travel.is_none() {
+                Some(http::listen(self.clone(), BOOT, Some(l.clone()))?)
+            } else {
+                None
+            };
             let md = if lab() {
                 None
             } else {
@@ -140,26 +228,83 @@ impl App {
             Ok(())
         })();
         if let Err(e) = result {
-            st.access = Access::default();
-            st.hosting = None;
+            st.halt();
             st.notice = e.to_string();
-            tray::status(false, false)
         } else {
             st.notice.clear()
         }
     }
-    pub fn disconnect(&self) {
-        if let Ok(mut s) = self.state.lock() {
+    fn end_travel(self: &Arc<Self>, s: &mut State) {
+        s.halt();
+        self.refresh_locked(s);
+    }
+    pub fn removed_address(self: &Arc<Self>, ip: Ipv4Addr) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.travel.as_ref().is_some_and(|t| t.lan.ip == ip) {
+                self.end_travel(&mut state);
+            }
+        }
+    }
+    fn start_travel(self: &Arc<Self>, s: &mut State, v: &Value) -> Result<()> {
+        let lan = travel_network(
+            networks()?,
+            s.identity.profile.as_deref(),
+            s.identity.credential.is_some() && s.identity.binding.is_some(),
+            v,
+        )?;
+        let until = Instant::now() + travel_duration(v, lab());
+        let weak = Arc::downgrade(self);
+        let (cancel, wake) = mpsc::channel();
+        thread::Builder::new()
+            .name("travel-expiry".into())
+            .spawn(move || {
+                if let Err(mpsc::RecvTimeoutError::Timeout) =
+                    wake.recv_timeout(until.saturating_duration_since(Instant::now()))
+                {
+                    if let Some(app) = weak.upgrade() {
+                        if let Ok(mut state) = app.state.lock() {
+                            if state.travel.as_ref().is_some_and(|t| t.until == until) {
+                                app.end_travel(&mut state);
+                            }
+                        }
+                    }
+                }
+            })?;
+        s.halt();
+        s.paused = false;
+        s.travel = Some(Travel {
+            lan,
+            until,
+            _cancel: cancel,
+        });
+        self.refresh_locked(s);
+        if s.travel.is_none() {
+            self.refresh_locked(s);
+            bail!("Could not start travel access. Recheck your Private hotspot.");
+        }
+        Ok(())
+    }
+    fn stop(self: &Arc<Self>, s: &mut State) {
+        if s.travel.is_some() {
+            self.end_travel(s);
+        } else {
             s.access = Access::default();
             tray::status(s.hosting.is_some(), false);
         }
     }
-    pub fn check_worker(&self) -> bool {
+    pub fn disconnect(self: &Arc<Self>) {
         if let Ok(mut s) = self.state.lock() {
-            if s.access.active.is_some() && !s.hosting.as_ref().is_some_and(|h| h.lan.current()) {
-                s.access = Access::default();
-                s.hosting = None;
-                tray::status(false, false);
+            self.stop(&mut s);
+        }
+    }
+    pub fn check_worker(self: &Arc<Self>) -> bool {
+        if let Ok(mut s) = self.state.lock() {
+            if s.access.active.is_some() {
+                if s.travel.is_some() {
+                    self.refresh_locked(&mut s);
+                } else if !s.hosting.as_ref().is_some_and(|h| h.lan.current()) {
+                    s.halt();
+                }
             }
             if s.access.active.as_mut().is_some_and(Active::done) {
                 s.access.active = None;
@@ -172,7 +317,8 @@ impl App {
     pub fn cert(&self, r: Request, l: &Lan) -> Result<Reply> {
         let s = self.state.lock().unwrap();
         ensure!(
-            !r.post
+            s.travel.is_none()
+                && !r.post
                 && s.hosting.as_ref().is_some_and(|h| &h.lan == l)
                 && s.access
                     .setup
@@ -191,15 +337,24 @@ impl App {
         }
         ensure!(r.admin == self.secret, "Reopen the panel from the tray");
         let mut s = self.state.lock().unwrap();
+        if s.travel.is_some() {
+            ensure!(
+                matches!(
+                    r.path.as_str(),
+                    "/status" | "/end-travel" | "/stop" | "/disable"
+                ),
+                "End travel access before changing hosting or pairing"
+            );
+        }
         let mut response = json!({"ok":true});
         match r.path.as_str() {
             "/status" => {
                 let selected = s.identity.profile.clone();
-                if s.hosting.as_ref().is_some_and(|h| !h.lan.current()) {
-                    s.hosting = None;
-                    s.access = Access::default();
+                if s.travel.is_some() {
+                    self.refresh_locked(&mut s);
+                } else if s.hosting.as_ref().is_some_and(|h| !h.lan.current()) {
+                    s.halt();
                     s.notice = "Home network unavailable. Reconnect to your saved network.".into();
-                    tray::status(false, false)
                 }
                 let address = s.hosting.as_ref().map(|h| h.lan.ip);
                 let nets: Vec<_> = networks()?
@@ -209,7 +364,11 @@ impl App {
                 response = json!({"networks":nets,"profile":selected,"address":address,"notice":s.notice,
  "remote":format!("https://{}:{HTTPS}/",self.host),"fingerprint":fingerprint(&s.identity.ca),"expires":s.identity.expires,
  "paired":s.identity.credential.is_some(),"peer":s.access.active.as_ref().map(|a|a.peer),
- "ffmpeg":ffmpeg().is_ok(),"lab":lab()});
+ "ffmpeg":ffmpeg().is_ok(),"lab":lab(),"paused":s.paused});
+                if let Some(t) = &s.travel {
+                    response["travel"] = json!({"id":t.lan.id,"name":t.lan.name,"ip":t.lan.ip,
+                        "seconds":t.until.saturating_duration_since(Instant::now()).as_secs()});
+                }
                 if let Some(p) = s.access.pending.as_ref().filter(|p| p.alive(120)) {
                     response["pending"] = json!({"peer":p.value.peer,"code":p.value.code})
                 }
@@ -232,20 +391,30 @@ impl App {
                 next.profile = Some(id.into());
                 next.save(&self.dir)?;
                 s.identity = next;
+                s.paused = false;
                 drop(s);
                 self.refresh();
                 return Ok(Reply::json(response));
             }
-            "/stop" => {
-                s.access = Access::default();
-                tray::status(s.hosting.is_some(), false);
+            "/travel" => self.start_travel(&mut s, &r.json)?,
+            "/end-travel" => {
+                ensure!(s.travel.is_some(), "Travel access already ended");
+                self.end_travel(&mut s);
             }
+            "/stop" => self.stop(&mut s),
             "/disable" => {
-                s.access = Access::default();
-                s.hosting = None;
-                tray::status(false, false);
-                s.identity.profile = None;
-                s.identity.save(&self.dir)?;
+                let travel = s.travel.is_some();
+                s.halt();
+                if travel {
+                    s.paused = true;
+                    s.notice =
+                        "Hosting paused until restart. Your home network is still saved.".into();
+                } else {
+                    s.identity.profile = None;
+                    s.identity.save(&self.dir)?;
+                    s.paused = false;
+                    s.notice.clear();
+                }
             }
             "/setup" => {
                 ensure!(
@@ -280,15 +449,22 @@ impl App {
         }
         Ok(Reply::json(response))
     }
-    pub fn remote(&self, r: Request, peer: Ipv4Addr, l: &Lan) -> Result<Reply> {
-        if !r.post {
-            return asset(&r.path, false);
-        }
-        ensure!(l.allows(peer) && l.current(), "Recheck your home network");
+    pub fn remote(self: &Arc<Self>, r: Request, peer: Ipv4Addr, l: &Lan) -> Result<Reply> {
         let mut s = self.state.lock().unwrap();
+        if s.travel.is_some() {
+            self.refresh_locked(&mut s);
+        }
         ensure!(
             s.hosting.as_ref().is_some_and(|h| &h.lan == l),
             "Listener off"
+        );
+        if !r.post {
+            return asset(&r.path, false);
+        }
+        // Travel already revalidated the exact profile and address above.
+        ensure!(
+            l.allows(peer) && (s.travel.is_some() || l.current()),
+            "Recheck your Private network"
         );
         let v = &r.json;
         let wa = verifier(&self.host, &format!("https://{}:{HTTPS}", self.host));
@@ -301,7 +477,8 @@ impl App {
             "/api/register" => {
                 let key = field(v, "pair")?;
                 ensure!(
-                    s.identity.credential.is_none()
+                    s.travel.is_none()
+                        && s.identity.credential.is_none()
                         && s.access
                             .setup
                             .as_ref()
@@ -331,7 +508,8 @@ impl App {
                 match state {
                     Ceremony::Register(state) => {
                         ensure!(
-                            s.identity.credential.is_none()
+                            s.travel.is_none()
+                                && s.identity.credential.is_none()
                                 && s.access.setup.as_ref().is_some_and(|p| p.alive(600)),
                             "Pairing expired"
                         );
@@ -385,6 +563,14 @@ impl App {
                     bail!("A session is already running. Disconnect it first.")
                 }
                 let (active, answer) = Active::launch(&ffmpeg()?, l.ip, peer, field(v, "sdp")?)?;
+                if s.travel
+                    .as_ref()
+                    .is_some_and(|t| Instant::now() >= t.until || !t.lan.current())
+                {
+                    drop(active);
+                    self.end_travel(&mut s);
+                    bail!("Travel access ended");
+                }
                 s.access.active = Some(active);
                 tray::status(true, true);
                 answer
@@ -392,5 +578,79 @@ impl App {
             _ => bail!("Unknown request"),
         };
         Ok(Reply::json(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn personal() -> Lan {
+        Lan {
+            id: "hotspot".into(),
+            name: "Personal hotspot".into(),
+            ip: Ipv4Addr::new(192, 168, 42, 2),
+            bits: 24,
+        }
+    }
+
+    #[test]
+    fn travel_needs_pairing_consent_and_one_exact_network() {
+        let selected = json!({"id":"hotspot","ip":"192.168.42.2","personal":true});
+        let start =
+            |home, paired, body: &Value| travel_network(vec![personal()], home, paired, body);
+        let home = Some("home");
+        assert_eq!(start(home, true, &selected).unwrap(), personal());
+        assert!(start(home, false, &selected).is_err());
+        assert!(start(None, true, &selected).is_err());
+        assert!(start(Some("hotspot"), true, &selected).is_err());
+        for (name, value) in [
+            ("ip", json!("192.168.42.9")),
+            ("id", json!("campus")),
+            ("personal", json!(false)),
+        ] {
+            let mut invalid = selected.clone();
+            invalid[name] = value;
+            assert!(start(home, true, &invalid).is_err());
+        }
+        assert!(travel_network(vec![personal(), personal()], home, true, &selected).is_err());
+    }
+
+    #[test]
+    fn no_roaming_or_renewal_and_lab_timeout_only() {
+        let now = Instant::now();
+        let (cancel, _watch) = mpsc::channel();
+        let t = Travel {
+            lan: personal(),
+            until: now + TRAVEL_LIMIT,
+            _cancel: cancel,
+        };
+        assert!(t.valid(now, &[personal()]));
+        assert!(!t.valid(now, &[]));
+        assert!(!t.valid(now, &[personal(), personal()]));
+        assert!(!t.valid(
+            now,
+            &[Lan {
+                id: "other".into(),
+                ..personal()
+            }]
+        ));
+        assert!(!t.valid(
+            now,
+            &[Lan {
+                ip: Ipv4Addr::new(192, 168, 42, 3),
+                ..personal()
+            }]
+        ));
+        assert!(!t.valid(now + Duration::from_secs(7200), &[personal()]));
+        assert_eq!(
+            travel_duration(&json!({"seconds":3}), true),
+            Duration::from_secs(3)
+        );
+        assert_eq!(travel_duration(&json!({"seconds":3}), false), TRAVEL_LIMIT);
+        assert_eq!(
+            travel_duration(&json!({"seconds":7201}), true),
+            TRAVEL_LIMIT
+        );
     }
 }

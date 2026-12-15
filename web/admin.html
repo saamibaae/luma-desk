@@ -4,6 +4,21 @@
 <section class="hero"><div><small>Windows host</small><h1 id="title">Your laptop</h1><p id="hint">Checking the local connection…</p></div>
 <div class="art" aria-hidden="true"><div class="monitor"></div><div class="air"></div><div class="device"></div></div></section>
 <div id="notice" class="notice" role="alert" hidden></div>
+<section id="travel" class="card" hidden>
+<h2>Personal hotspot</h2>
+<div id="travelChoose">
+<p>Connect the laptop and your paired browser through a hotspot you control. Use a Windows Private connection. Never mark campus or shared Wi-Fi as Private for this.</p>
+<div id="travelOptions">
+<div class="row"><select aria-label="Personal hotspot" id="hotspot"></select></div>
+<p><label><input id="personal" type="checkbox"> I own this hotspot and trust the devices on it.</label></p>
+<p>Starting ends any current session. Only your paired browser can connect for up to two hours. Your home network stays saved.</p>
+<button class="primary" id="travelStart" disabled>Use hotspot for 2 hours</button>
+</div>
+</div>
+<div id="travelActive" hidden><strong id="travelTime"></strong>
+<p>Only your paired browser can connect. Losing this network, restarting Luma Desk or stopping access ends travel mode.</p>
+<button class="primary" id="travelEnd">End travel access</button></div>
+</section>
 <section id="home" class="card" hidden><h2>Choose your home network</h2><p>Only the selected Windows Private network can reach your laptop. Other devices still need your approval and a passkey.</p><div class="row"><select aria-label="Network" id="net"></select><button class="primary" id="enable">Enable on this network</button></div></section>
 <section id="live" hidden><div class="card"><div class="row between"><div><small>Open in iPhone Chrome</small><strong id="address"></strong><p id="netname"></p></div><button class="primary" id="setup">Pair iPhone</button><button class="danger" id="disconnect" hidden>Disconnect</button></div></div>
 <div id="instructions" class="card" hidden>

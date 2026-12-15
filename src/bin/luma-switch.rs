@@ -174,7 +174,7 @@ impl State {
                 w!("Start hosting\nUse the saved home network without opening a browser.")),
             Self::Local => (
                 w!("Waiting for a home network"),
-                w!("The app is running, but your phone cannot connect. Rejoin your home Wi-Fi or open settings to enable hosting."),
+                w!("Rejoin your saved home Wi-Fi or open settings to use a personal hotspot for up to two hours."),
                 w!("Stop Luma Desk\nQuit the tray app. Keep your phone pairing.")),
             Self::Ready => (
                 w!("Hosting is on"),

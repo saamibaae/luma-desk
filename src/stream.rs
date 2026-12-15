@@ -37,6 +37,8 @@ const TARGETS: [u32; 6] = [5, 8, 18, 25, 32, 40];
 const MINIMUMS: [u32; 6] = [3, 4, 6, 8, 12, 15];
 const SECOND: Duration = Duration::from_secs(1);
 const CHUNK: usize = 16 * 1024 - 5;
+const SCTP_CAPACITY: usize = 2 * 1024 * 1024;
+const MAX_PICTURE: usize = 4 * 1024 * 1024; // The browser's frame assembly limit.
 
 #[derive(Default)]
 struct Offer {
@@ -174,8 +176,9 @@ struct Quality {
     cap: u32,
     size: usize,
     rate: u32,
-    good: u32,
-    bad: u32,
+    // Shift registers of one-second observations. Missing feedback is neutral.
+    good: u16,
+    bad: u8,
     changed: Instant,
 }
 
@@ -218,19 +221,15 @@ impl Quality {
             _ => bail!("Unknown codec"),
         };
         let wc = msg["webcodecs"].as_bool().unwrap_or(self.webcodecs);
-        let cap = msg["mbps"].as_u64().unwrap_or(40).clamp(8, 40) as u32;
+        let cap = msg["mbps"].as_u64().unwrap_or(self.cap.into()).clamp(8, 40) as u32;
         if (self.mode, self.preference, self.webcodecs, self.cap) != (mode, prefer, wc, cap) {
             self.mode = mode;
             self.preference = prefer;
             self.webcodecs = wc;
             self.cap = cap;
             self.size = if mode == "auto" { 3 } else { self.ceiling() };
-            self.rate = if msg["mbps"].is_number() {
-                cap
-            } else {
-                TARGETS[self.size]
-            };
-            self.reset();
+            self.rate = TARGETS[self.size].min(cap);
+            self.reset(Instant::now());
         }
         Ok(())
     }
@@ -268,24 +267,22 @@ impl Quality {
         }
         None
     }
-    fn reset(&mut self) {
+    fn reset(&mut self, now: Instant) {
         self.good = 0;
         self.bad = 0;
-        self.changed = Instant::now();
+        self.changed = now;
     }
     // Encoder restarts cost a keyframe. Avoid changing on isolated loss or
     // during warmup. Step bitrate down before sacrificing desktop resolution.
-    fn adapt(&mut self, current: Setting, congested: bool, healthy: bool) {
-        if self.changed.elapsed() < SECOND * 5 {
+    fn adapt(&mut self, current: Setting, congested: bool, healthy: bool, now: Instant) {
+        if now.saturating_duration_since(self.changed) < SECOND * 3 {
             return;
         }
-        self.bad = if congested { self.bad + 1 } else { 0 };
-        self.good = if healthy && !congested {
-            self.good + 1
-        } else {
-            0
-        };
-        if self.bad >= 3 {
+        // Tolerate two lost reports or spikes. Recurring trouble separated by
+        // a clean sample should still adapt. Recover more slowly than we cut.
+        self.bad = ((self.bad << 1) | u8::from(congested)) & 0b11111;
+        self.good = ((self.good << 1) | u16::from(healthy && !congested)) & 0xfff;
+        if self.bad.count_ones() >= 3 {
             self.size = current.size;
             let floor = MINIMUMS[self.size].min(self.cap);
             if current.mbps > floor {
@@ -294,8 +291,8 @@ impl Quality {
                 self.size -= 1;
                 self.rate = current.mbps.min(TARGETS[self.size]);
             }
-            self.reset();
-        } else if self.good >= 12 {
+            self.reset(now);
+        } else if healthy && self.bad == 0 && self.good.count_ones() >= 10 {
             let target = if current.path == Pathway::Hevc && current.size == 4 {
                 25
             } else {
@@ -308,7 +305,7 @@ impl Quality {
                 self.size = current.size + 1;
                 self.rate = TARGETS[self.size].min(self.cap);
             }
-            self.reset();
+            self.reset(now);
         }
     }
 }
@@ -318,19 +315,51 @@ impl Quality {
 struct Capture {
     active: Option<(Setting, Video)>,
     pending: Option<(Setting, Receiver<Result<Video>>)>,
+    window: Option<usize>,
+    switching: bool,
     changed: Instant,
     last_frame: Instant,
     retry: u8,
+    smooth_since: Option<Instant>,
+    smooth_frames: u32,
 }
 impl Capture {
     fn new(now: Instant) -> Self {
         Self {
             active: None,
             pending: None,
+            window: None,
+            switching: false,
             changed: now,
             last_frame: now,
             retry: 0,
+            smooth_since: None,
+            smooth_frames: 0,
         }
+    }
+    fn allow_retry(&mut self) -> bool {
+        if self.retry >= 2 {
+            return false;
+        }
+        self.retry += 1;
+        self.smooth_since = None;
+        self.smooth_frames = 0;
+        true
+    }
+    fn observed_frame(&mut self, now: Instant) {
+        if self.retry > 0 {
+            if now.saturating_duration_since(self.last_frame) > Duration::from_millis(500) {
+                self.smooth_since = None;
+                self.smooth_frames = 0;
+            }
+            let start = *self.smooth_since.get_or_insert(now);
+            self.smooth_frames += 1;
+            // A single startup IDR is not evidence of a recovered encoder.
+            if now.saturating_duration_since(start) >= SECOND * 10 && self.smooth_frames >= 300 {
+                self.retry = 0;
+            }
+        }
+        self.last_frame = now;
     }
     fn request(&mut self, ffmpeg: &Path, setting: Setting, test: bool) {
         if self.pending.is_some() || self.active.as_ref().is_some_and(|(s, _)| s == &setting) {
@@ -342,9 +371,16 @@ impl Capture {
         let (tx, rx) = mpsc::sync_channel(1);
         let path = ffmpeg.to_owned();
         let (w, h) = SIZES[setting.size];
+        let window = self.window;
         thread::spawn(move || {
-            let start = if test { Video::synthetic } else { Video::start };
-            let _ = tx.send(start(&path, w, h, setting.mbps, setting.codec()));
+            let started = if test {
+                Video::synthetic(&path, w, h, setting.mbps, setting.codec())
+            } else if let Some(hwnd) = window {
+                Video::window(&path, w, h, setting.mbps, setting.codec(), hwnd)
+            } else {
+                Video::start(&path, w, h, setting.mbps, setting.codec())
+            };
+            let _ = tx.send(started);
         });
         self.pending = Some((setting, rx));
         self.changed = Instant::now();
@@ -378,8 +414,20 @@ impl Capture {
 struct Packet {
     ms: u32,
     key: bool,
+    budget: usize,
     offset: usize,
     data: Vec<u8>,
+}
+
+// About 80 ms of video, with room for at least four fragments at low rates.
+// The rest of the shared SCTP buffer remains available to control replies.
+fn video_budget(mbps: u32) -> usize {
+    (mbps as usize * 10_000).clamp(64 * 1024, 384 * 1024)
+}
+enum Progress {
+    Blocked,
+    Partial,
+    Complete(usize),
 }
 #[derive(Default)]
 struct Framer {
@@ -388,58 +436,66 @@ struct Framer {
     packet: Option<Packet>,
 }
 impl Framer {
-    fn begin(&mut self, rtc: &mut Rtc, id: ChannelId, ms: u32, data: Vec<u8>) -> Result<bool> {
+    fn discard(&mut self) {
+        self.pressure = true;
+        self.waiting_for_idr = true;
+        self.packet = None;
+    }
+    fn begin(&mut self, ms: u32, mbps: u32, data: Vec<u8>) -> bool {
+        if data.is_empty() || data.len() > MAX_PICTURE {
+            self.discard();
+            return false;
+        }
         let key = data
             .windows(4)
             .any(|s| s[..3] == [0, 0, 1] && s[3] & 31 == 5);
         if self.waiting_for_idr && !key {
-            return Ok(false);
-        }
-        let mut channel = rtc.channel(id).context("Frame channel closed")?;
-        let queued = channel.buffered_amount();
-        if queued > 256 * 1024
-            || queued + data.len() + data.len() / CHUNK * 5 + 5 > 2 * 1024 * 1024 - 65536
-        {
-            self.pressure = true;
-            self.waiting_for_idr = true;
-            return Ok(false);
+            return false;
         }
         self.packet = Some(Packet {
             ms,
             key,
+            budget: video_budget(mbps),
             offset: 0,
             data,
         });
         self.waiting_for_idr = false;
-        Ok(true)
+        true
+    }
+    fn can_write(&mut self, queued: usize, ms: u32) -> bool {
+        let Some(p) = &self.packet else { return false };
+        // A partial picture is safe to abandon because the next first-chunk
+        // flag resets browser assembly. Only resume on a fresh keyframe.
+        if ms.wrapping_sub(p.ms) > 200 {
+            self.discard();
+            return false;
+        }
+        let fragment = (p.data.len() - p.offset).min(CHUNK) + 5;
+        queued.saturating_add(fragment) <= p.budget
     }
     // One mutation per str0m poll cycle, even on a large IDR.
-    fn advance(&mut self, rtc: &mut Rtc, id: ChannelId) -> Result<Option<usize>> {
-        let Some(p) = self.packet.as_mut() else {
-            return Ok(None);
-        };
+    fn advance(&mut self, rtc: &mut Rtc, id: ChannelId, ms: u32) -> Result<Progress> {
+        let mut channel = rtc.channel(id).context("Frame channel closed")?;
+        if !self.can_write(channel.buffered_amount(), ms) {
+            return Ok(Progress::Blocked);
+        }
+        let p = self.packet.as_mut().context("Missing picture")?;
         let end = (p.offset + CHUNK).min(p.data.len());
         let last = end == p.data.len();
         let mut chunk = Vec::with_capacity(end - p.offset + 5);
         chunk.push(((p.offset == 0) as u8) | ((last as u8) << 1) | ((p.key as u8) << 2));
         chunk.extend_from_slice(&p.ms.to_be_bytes());
         chunk.extend_from_slice(&p.data[p.offset..end]);
-        if !rtc
-            .channel(id)
-            .context("Frame channel closed")?
-            .write(true, &chunk)?
-        {
-            self.waiting_for_idr = true;
-            self.pressure = true;
-            self.packet = None;
-            return Ok(None);
+        if !channel.write(true, &chunk)? {
+            self.discard();
+            return Ok(Progress::Blocked);
         }
         p.offset = end;
         if last {
             self.packet = None;
-            return Ok(Some(end));
+            return Ok(Progress::Complete(end));
         }
-        Ok(None)
+        Ok(Progress::Partial)
     }
 }
 
@@ -481,6 +537,33 @@ impl Session<'_> {
         match msg["t"].as_str() {
             Some("ping") => return Ok(Some(json!({"t":"pong","id":msg["id"]}))),
             Some("feedback") => self.metrics.feedback = Some(msg.clone()),
+            Some("windowVideo") => {
+                let ctrl = self
+                    .controls
+                    .as_mut()
+                    .context("Window capture disabled during local test")?;
+                let on = msg["on"].as_bool().context("Invalid source selection")?;
+                ensure!(
+                    !self.capture.switching
+                        && self.capture.pending.is_none()
+                        && self.capture.active.is_some(),
+                    "Wait for the current video change, then try again."
+                );
+                if self.capture.window.is_some() == on {
+                    return Ok(Some(json!({"t":"windowVideo","on":on})));
+                }
+                let window = ctrl.window_source(on)?;
+                // A source switch is a hard cut. Neither an encoder fallback nor
+                // a pending quality change may resume streaming the old source.
+                let mut next = Capture::new(Instant::now());
+                next.window = window;
+                next.switching = true;
+                let old = std::mem::replace(&mut self.capture, next);
+                thread::spawn(move || drop(old));
+                self.framer = Framer::default();
+                self.metrics = Metrics::default();
+            }
+            _ if self.capture.switching => return Ok(None),
             Some("quality") => {
                 self.quality.set(msg)?;
                 self.ready = Some(Instant::now());
@@ -590,6 +673,9 @@ impl Session<'_> {
         let loss = fb["loss"].as_f64().or(m.loss);
         let fps = m.frames as f64 / seconds;
         let client = fb["fps"].as_f64();
+        // Some receivers can decode at 60 Hz while falling behind in presentation.
+        // Hysteresis filters individual compositor scheduling spikes.
+        let presented = fb["submitted"].as_f64();
         let pressure = std::mem::take(&mut self.framer.pressure);
         let actual = m.bytes as f64 * 8.0 / seconds / 1e6;
         let delivery_problem = actual > 6.
@@ -602,13 +688,15 @@ impl Session<'_> {
             || rtt.is_some_and(|v| v > 55.)
             || fb["dropped"].as_f64().is_some_and(|v| v > 0.06)
             || fps < 42.
+            || (fps > 55. && presented.is_some_and(|v| v < 51.))
             || (fps > 50. && client.is_some_and(|v| v < 42.));
         let healthy = client.is_some_and(|v| v >= 55.)
+            && presented.is_none_or(|v| v >= 56.)
             && fps >= 55.
-            && rtt.unwrap_or(0.) < 24.
+            && rtt.is_some_and(|v| (0.0..24.).contains(&v))
             && loss.unwrap_or(0.) <= 0.003;
         if self.capture.pending.is_none() {
-            self.quality.adapt(*s, congested, healthy);
+            self.quality.adapt(*s, congested, healthy, now);
         }
         let (width, height) = SIZES[s.size];
         send(
@@ -637,13 +725,6 @@ impl Session<'_> {
         if !self.ready.is_some_and(|start| now >= start) {
             return Ok(false);
         }
-        if let Some(ch) = self.tracks.frames.filter(|_| self.framer.packet.is_some()) {
-            if let Some(bytes) = self.framer.advance(rtc, ch)? {
-                self.metrics.bytes += bytes as u64;
-                self.metrics.frames += 1;
-            }
-            return Ok(true);
-        }
         if self.quality.webcodecs && self.tracks.frames.is_none() && now - self.origin < SECOND {
             return Ok(false);
         }
@@ -655,8 +736,11 @@ impl Session<'_> {
             .request(self.ffmpeg, setting, self.controls.is_none());
         match self.capture.poll() {
             Ok(true) => {
-                self.quality.reset();
-                self.framer.waiting_for_idr = true;
+                self.quality.reset(now);
+                self.framer = Framer {
+                    waiting_for_idr: true,
+                    ..Default::default()
+                };
                 self.last_report = now;
                 self.metrics = Metrics::default();
                 let (s, video) = self.capture.active.as_ref().unwrap();
@@ -667,10 +751,28 @@ impl Session<'_> {
                     json!({"t":"stream","width":w,"height":h,"transport":s.transport(),"codec":s.codec(),
                     "mbps":s.mbps,"encoder":video.encoder()}),
                 )?;
+                if std::mem::take(&mut self.capture.switching) {
+                    send(
+                        rtc,
+                        id,
+                        json!({"t":"windowVideo","on":self.capture.window.is_some()}),
+                    )?;
+                }
                 return Ok(true);
             }
             Ok(false) => {}
             Err(e) => {
+                if self.capture.window.is_some()
+                    && setting.path != Pathway::Hevc
+                    && self.capture.active.is_none()
+                {
+                    send(
+                        rtc,
+                        id,
+                        json!({"t":"error","message":"Window video failed. Check FFmpeg gfxcapture and reconnect."}),
+                    )?;
+                    return Err(e);
+                }
                 if setting.path == Pathway::Hevc {
                     self.tracks.hevc = None;
                 } else if setting.size > 0 {
@@ -679,12 +781,14 @@ impl Session<'_> {
                 } else {
                     return Err(e);
                 }
-                self.quality.reset();
-                send(
-                    rtc,
-                    id,
-                    json!({"t":"error","message":format!("Encoder unavailable, trying a fallback. {e}")}),
-                )?;
+                self.quality.reset(now);
+                if !self.capture.switching {
+                    send(
+                        rtc,
+                        id,
+                        json!({"t":"error","message":format!("Encoder unavailable, trying a fallback. {e}")}),
+                    )?;
+                }
                 return Ok(true);
             }
         }
@@ -716,6 +820,17 @@ impl Session<'_> {
                 }
             }
         }
+        if let Some(ch) = self.tracks.frames.filter(|_| self.framer.packet.is_some()) {
+            return match self.framer.advance(rtc, ch, ms as u32)? {
+                Progress::Blocked => Ok(false),
+                Progress::Partial => Ok(true),
+                Progress::Complete(bytes) => {
+                    self.metrics.bytes += bytes as u64;
+                    self.metrics.frames += 1;
+                    Ok(true)
+                }
+            };
+        }
         let Some((s, video)) = self.capture.active.as_mut() else {
             return Ok(false);
         };
@@ -723,20 +838,20 @@ impl Session<'_> {
             Ok(Some(frame)) => frame,
             Ok(None) if now - self.capture.last_frame < SECOND * 6 => return Ok(false),
             _ => {
-                ensure!(self.capture.retry < 2, "Display capture stopped");
-                self.capture.retry += 1;
+                ensure!(self.capture.allow_retry(), "Display capture stopped");
                 let old = self.capture.active.take();
                 thread::spawn(move || drop(old));
                 return Ok(false);
             }
         };
-        self.capture.last_frame = now;
+        let s = *s;
+        self.capture.observed_frame(now);
         let bytes = data.len();
         if s.path == Pathway::Frames {
-            let Some(ch) = self.tracks.frames else {
+            if self.tracks.frames.is_none() {
                 return Ok(false);
-            };
-            return self.framer.begin(rtc, ch, ms as u32, data);
+            }
+            return Ok(self.framer.begin(ms as u32, s.mbps, data));
         } else {
             let mid = self.tracks.video.context("Video track unavailable")?;
             let pt = if s.path == Pathway::Hevc {
@@ -796,7 +911,7 @@ pub fn run(
         .clear_codecs()
         .enable_opus(caps.audio, false)
         .enable_h265(caps.hevc.is_some())
-        .set_sctp_max_buffered_amount(2 * 1024 * 1024)
+        .set_sctp_max_buffered_amount(SCTP_CAPACITY)
         .set_sctp_max_message_size(65536)
         .set_stats_interval(Some(SECOND));
     if let Some(profile) = caps.avc {
@@ -857,6 +972,7 @@ fn drive(
 ) -> Result<()> {
     let addr = socket.local_addr()?;
     let mut buf = [0; 4096];
+    let mut received = false;
     while rtc.is_alive() && !crate::STOP.load(std::sync::atomic::Ordering::Relaxed) {
         let due = match rtc.poll_output()? {
             Output::Transmit(tx) => {
@@ -884,11 +1000,16 @@ fn drive(
             rtc.handle_input(Input::Timeout(now))?;
             continue;
         }
-        if session.tick(rtc, now)? {
+        // Alternate inbound work with media. Even a multi-chunk keyframe
+        // yields to queued input and SCTP acknowledgements between chunks.
+        // A burst of received packets must also yield to the lock watchdog.
+        let ticked = std::mem::take(&mut received);
+        if ticked && session.tick(rtc, now)? {
             continue;
         }
         match socket.recv_from(&mut buf) {
             Ok((n, source)) if source.ip() == IpAddr::V4(peer) => {
+                received = true;
                 if let Ok(contents) = (&buf[..n]).try_into() {
                     let packet = Receive {
                         proto: Protocol::Udp,
@@ -902,9 +1023,11 @@ fn drive(
                     }
                 }
             }
-            Ok(_) => continue,
+            Ok(_) => received = true,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                thread::sleep((due - now).min(Duration::from_millis(1)));
+                if ticked || !session.tick(rtc, now)? {
+                    thread::sleep((due - now).min(Duration::from_millis(1)));
+                }
             }
             Err(e) => return Err(e.into()),
         }
@@ -954,26 +1077,29 @@ mod tests {
 
     #[test]
     fn reduce_rate_before_pixels_and_probe_after_recovery() {
-        let mut q = Quality::new(Instant::now());
+        let start = Instant::now();
+        let mut q = Quality::new(start);
         let current = Setting {
             size: 3,
             mbps: 25,
             path: Pathway::Avc,
         };
-        q.changed -= SECOND * 6;
-        for _ in 0..2 {
-            q.adapt(current, true, false)
+        for i in 1..=4 {
+            q.adapt(current, true, false, start + SECOND * i);
         }
         assert_eq!(q.rate, 25);
-        q.adapt(current, true, false);
-        assert!(q.rate < 25 && q.size == 3);
-        q.changed -= SECOND * 6;
-        for _ in 0..3 {
-            q.adapt(Setting { mbps: 8, ..current }, true, false)
+        q.adapt(current, true, false, start + SECOND * 5);
+        assert_eq!((q.size, q.rate), (3, 16));
+        for i in 6..=10 {
+            q.adapt(
+                Setting { mbps: 8, ..current },
+                true,
+                false,
+                start + SECOND * i,
+            )
         }
         assert_eq!(q.size, 2);
-        q.changed -= SECOND * 6;
-        for _ in 0..12 {
+        for i in 11..=24 {
             q.adapt(
                 Setting {
                     size: 2,
@@ -981,10 +1107,85 @@ mod tests {
                     ..current
                 },
                 false,
-                true,
+                i != 15 && i != 20,
+                start + SECOND * i,
             )
         }
         assert_eq!((q.size, q.rate), (3, 25));
+    }
+
+    #[test]
+    fn transient_stalls_do_not_throw_away_resolution() {
+        let t = Instant::now();
+        let mut q = Quality::new(t);
+        let current = Setting {
+            size: 3,
+            mbps: 25,
+            path: Pathway::Frames,
+        };
+        for i in 3..=10 {
+            let bad = matches!(i, 3 | 4);
+            q.adapt(current, bad, !bad, t + SECOND * i);
+        }
+        assert_eq!((q.size, q.rate), (3, 25));
+        for i in 11..=15 {
+            let bad = i % 2 == 1;
+            q.adapt(current, bad, !bad, t + SECOND * i);
+        }
+        assert_eq!((q.size, q.rate), (3, 16));
+        let reduced = Setting {
+            mbps: 16,
+            ..current
+        };
+        for i in 16..=29 {
+            q.adapt(reduced, false, false, t + SECOND * i);
+        }
+        assert_eq!((q.size, q.rate), (3, 16));
+        for i in 30..=39 {
+            q.adapt(reduced, false, true, t + SECOND * i);
+        }
+        assert_eq!((q.size, q.rate), (3, 20));
+    }
+
+    #[test]
+    fn stale_partial_picture_waits_for_a_new_keyframe() {
+        let key = vec![0, 0, 0, 1, 0x65];
+        let delta = vec![0, 0, 1, 0x41];
+        let mut f = Framer::default();
+        let mut large = key.clone();
+        large.resize(512 * 1024, 0);
+        let start = u32::MAX - 20;
+        assert!(f.begin(start, 25, large));
+        assert!(f.can_write(0, start));
+        f.packet.as_mut().unwrap().offset = CHUNK;
+        assert!(!f.can_write(video_budget(25), 30));
+        assert!(f.can_write(0, 60));
+        assert!(!f.can_write(0, 190));
+        assert!(f.pressure && f.waiting_for_idr && f.packet.is_none());
+        assert!(!f.begin(191, 25, delta));
+        assert!(f.begin(192, 25, key));
+        assert!(!f.waiting_for_idr);
+        assert!(video_budget(8) < video_budget(25));
+        assert!(video_budget(40) + 65536 < SCTP_CAPACITY);
+    }
+
+    #[test]
+    fn capture_retry_budget_requires_sustained_recovery() {
+        let t = Instant::now();
+        let mut c = Capture::new(t);
+        assert!(c.allow_retry());
+        c.observed_frame(t);
+        c.observed_frame(t + SECOND * 20);
+        assert!(c.allow_retry());
+        assert!(!c.allow_retry());
+        for i in 0..=499 {
+            c.observed_frame(t + SECOND * 21 + Duration::from_millis(i * 20));
+        }
+        assert!(!c.allow_retry());
+        c.observed_frame(t + SECOND * 31);
+        assert!(c.allow_retry());
+        assert!(c.allow_retry());
+        assert!(!c.allow_retry());
     }
 
     #[test]

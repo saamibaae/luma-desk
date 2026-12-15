@@ -6,6 +6,13 @@ The Rust host runs in the Windows tray. **You can close the laptop browser after
 
 [Setup and controls](START-HERE.md) · [Build and test](#build-on-windows) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md)
 
+## New in 0.2
+
+- **Travel access** keeps the saved home network intact. Choose your own Private hotspot for up to two hours in the laptop dashboard. Only the browser already paired at home can authenticate.
+- **Performance** shows host and phone frame rates, received bitrate, drops, control RTT and available decoder or buffer measurements. Auto mode tolerates brief Wi-Fi interruptions and reduces bitrate before resolution.
+- **Focus window** zooms the desktop view. **Stream window** changes the video source to a specific Windows window with FFmpeg gfxcapture. System audio and system actions still apply to the whole PC.
+- **Follow pointer** keeps the cursor in view on a zoomed trackpad. Intel Quick Sync joins the encoder choices. Run the host with `--encoders` from a console with output redirected to a file to test synthetic video. This check runs only on demand.
+
 ## What you can do
 
 - Tap to click, use a relative trackpad, pinch to zoom, type, and send shortcuts.
@@ -16,11 +23,11 @@ The Rust host runs in the Windows tray. **You can close the laptop browser after
 
 ## Before you start
 
-This is an early Windows x64 build for one trusted home network, one paired browser and one active session. The current video sizes assume a 16:10 primary display on DXGI output 0. Other aspect ratios can stretch. Keep Windows awake, signed in and unlocked. The host cannot control UAC or the Windows lock screen. Protected video and displays that stop rendering while off may appear black.
+This is an early Windows x64 build for one saved home network, one optional temporary Private hotspot, one paired browser and one active session. The current video sizes assume a 16:10 primary display on DXGI output 0. Other aspect ratios can stretch. Keep Windows awake, signed in and unlocked. The host cannot control UAC or the Windows lock screen. Protected video and displays that stop rendering while off may appear black.
 
 The phone needs a browser that supports WebRTC and passkeys, permission to use the local network, and one-time trust in a unique local certificate. Review the **complete** fingerprint on the laptop before granting device-wide trust. Do not expose these ports to the internet.
 
-Luma Desk runs a separate **FFmpeg** executable. Use a Windows build with lavfi, ddagrab, tee, framecrc and at least one supported H.264 path (AMD AMF with vpp_amf, NVIDIA NVENC, or libx264). HEVC is optional. System audio needs libopus. Add FFmpeg to PATH before running the installer. FFmpeg is not bundled.
+Luma Desk runs a separate **FFmpeg** executable. Use a Windows build with lavfi, ddagrab, tee, framecrc and at least one supported H.264 path (AMD AMF with vpp_amf, NVIDIA NVENC, Intel QSV, or libx264). HEVC is optional. System audio needs libopus. Add FFmpeg to PATH before running the installer. FFmpeg is not bundled.
 
 ## Build on Windows
 
@@ -61,6 +68,8 @@ For an idle sample, close the dashboard, disconnect the phone and use `node test
 2. A session worker starts FFmpeg after authorization. DXGI captures Windows output 0. FFmpeg interleaves packet sizes and Annex B frames on one pipe. A bounded queue discards stale prediction chains until a keyframe.
 3. The Rust str0m library sends WebRTC video and optional WASAPI/Opus audio directly to the browser. A WebCodecs path handles some receivers with limited H.264 negotiation. The browser uses the embedded HTML, CSS and JavaScript with no external CDN or runtime framework.
 4. The host owns the worker through a Windows job. Closing the desktop switch leaves the host running. Stopping hosting exits the tray process and its worker. No relay, public ICE server or cloud login is required for the stream.
+
+The optional Windows integration test `cargo test --release --locked --bin luma-desk isolated_window_video -- --ignored --nocapture` briefly creates a test card and captures only that window with FFmpeg. It needs an interactive desktop and a build of FFmpeg with gfxcapture. It saves no media.
 
 ## License
 

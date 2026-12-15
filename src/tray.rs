@@ -86,7 +86,7 @@ unsafe fn icon(hwnd: HWND, command: u32, state: usize) -> bool {
     }
     let label = wide(match state {
         2 => "Luma Desk · Phone connected · Ctrl+Alt+F11 to stop",
-        1 => "Luma Desk · Ready on home network",
+        1 => "Luma Desk · Ready on local network",
         _ => "Luma Desk · Local settings",
     });
     d.szTip[..label.len()].copy_from_slice(&label);
@@ -94,12 +94,19 @@ unsafe fn icon(hwnd: HWND, command: u32, state: usize) -> bool {
 }
 unsafe extern "system" fn network(
     _: *const std::ffi::c_void,
-    _: *const MIB_UNICASTIPADDRESS_ROW,
-    _: MIB_NOTIFICATION_TYPE,
+    row: *const MIB_UNICASTIPADDRESS_ROW,
+    change: MIB_NOTIFICATION_TYPE,
 ) {
     let hwnd = HANDLE_WND.load(Ordering::Relaxed) as HWND;
     if !hwnd.is_null() {
-        PostMessageW(hwnd, NETWORK, 0, 0);
+        // Preserve address removal even if DHCP restores the same address
+        // before the normal network-change debounce fires.
+        let removed = if !row.is_null() && change == MibDeleteInstance {
+            (*row).Address.Ipv4.sin_addr.S_un.S_addr as usize
+        } else {
+            0
+        };
+        PostMessageW(hwnd, NETWORK, removed, 0);
     }
 }
 unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -150,6 +157,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             }
         }
         NETWORK | WM_POWERBROADCAST => {
+            if msg == NETWORK && w != 0 {
+                app.removed_address(std::net::Ipv4Addr::from((w as u32).to_ne_bytes()));
+            }
             SetTimer(hwnd, 1, 2500, None);
             return 1;
         }

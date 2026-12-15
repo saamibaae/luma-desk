@@ -38,6 +38,7 @@ async function main(){
  const call=async(path,body={},key=secret)=>{const r=await fetchLocal(admin+path,{method:'POST',headers:{'Content-Type':'application/json','X-Local-Key':key,Origin:admin.slice(0,-1)},body:JSON.stringify(body)});return r.json()};
  assert((await call('enable',{id:'lab'},'wrong')).error);
  const first=await call('status');assert(first.lab&&!first.address);
+ assert((await call('travel',{id:'lab-hotspot',ip:'127.0.0.2',personal:true})).error);
  browser=await chromium.launch({channel:'chrome',headless:true,args:['--host-resolver-rules=MAP laptop.local 127.0.0.1','--no-proxy-server','--allow-loopback-in-peer-connection','--disable-background-networking','--disable-background-timer-throttling','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding']});
  const ctx=await browser.newContext({ignoreHTTPSErrors:true,viewport:{width:1160,height:850}});
  const page=await ctx.newPage();
@@ -91,6 +92,24 @@ async function main(){
  assert((await call('status')).peer==='127.0.0.1');
  if(i===0){
  await pause(4000);
+ // The plain URL remains public to this subnet, including during a session.
+ // A clean browser profile has no paired binding or active media.
+ const other=await browser.newContext({ignoreHTTPSErrors:true});
+ try{
+  const guest=await other.newPage();
+  await guest.goto(p.url());
+  await guest.getByRole('button',{name:'Check again'}).waitFor({timeout:8000});
+  assert.equal(await guest.locator('#heading').textContent(),'Pair this browser');
+  assert(await guest.locator('#session').isHidden());
+  assert(await guest.evaluate(()=>!pc&&!video.srcObject&&!sound.srcObject));
+  const access=await guest.evaluate(async()=>{
+    const allowed=async name=>{try{await api(name,{});return true}catch{return false}};
+    return [await allowed('login'),await allowed('offer')];
+  });
+  assert.deepEqual(access,[false,false]);
+  assert.equal((await call('status')).peer,'127.0.0.1');
+  console.log('PASS unpaired browser sees only the pairing page during a live session');
+ }finally{await other.close()}
  console.log('Playback:',await p.locator('#stats').textContent(),await p.locator('#details').textContent());
  const stats=await p.evaluate(async()=>{const r=[];(await pc.getStats()).forEach(s=>{if(s.type==='inbound-rtp'&&s.kind==='video')r.push([s.frameWidth,s.frameHeight,s.framesDecoded,s.framesDropped,s.framesPerSecond]);});return {video:r,webcodecs:decoded}});
  console.log(stats);assert((stats.video[0]?.[2]||stats.webcodecs)>0);
@@ -106,13 +125,60 @@ async function main(){
    console.log('Synthetic soak',JSON.stringify({seconds:duration,decodeFps:fps,dropRatio:drop,submittedPerSecond:(b.submitted-a.submitted)/duration,finalSize:[b.width,b.height],codec:b.codec}));
    assert(fps>=58.5&&drop<.01,'Motion pass criteria missed');
  }
- await shot(p,'live');await p.locator('#more').click();await shot(p,'controls');await p.locator('#close').click();
+ await shot(p,'live');await p.locator('#more').click();await p.locator('#performance summary').click();
+ await p.waitForFunction(()=>['hostFps','phoneFps','phoneRate'].every(k=>Number(document.getElementById(k).textContent)>0));
+ await p.waitForFunction(()=>stats.transport==='frames'||!video.requestVideoFrameCallback||parseInt(document.getElementById('submittedFps').textContent,10)>0);
+ await shot(p,'controls');
+ await p.locator('#windowVideo').click();
+ await p.waitForFunction(()=>!document.getElementById('windowVideo').disabled&&document.getElementById('toast').textContent.includes('disabled'));
+ assert(await p.locator('#viewTools').isVisible());
+ await p.locator('#close').click();
+ // The synthetic worker cannot target a Windows window. Supply fixture bounds
+ // directly to the client to check zoom, rotation and source state changes.
+ await p.evaluate(()=>{
+   request='focusWindow';
+   message({data:JSON.stringify({t:'windowRect',x:.25,y:.25,w:.5,h:.5})});
+ });
+ assert(await p.evaluate(()=>scale>1));
+ await p.setViewportSize({width:402,height:874});
+ await p.waitForFunction(()=>scale>1&&innerWidth<innerHeight);
+ await p.locator('#fit').click();assert(await p.evaluate(()=>scale===1&&x===0&&y===0));
+ await p.evaluate(()=>message({data:JSON.stringify({t:'windowVideo',on:true})}));
+ assert(await p.evaluate(()=>document.getElementById('viewTools').hidden));
+ await p.evaluate(()=>message({data:JSON.stringify({t:'windowVideo',on:false})}));
+ await p.setViewportSize({width:874,height:402});
+ console.log('PASS receiver counters, window framing, rotation and lab input isolation');
  await p.locator('#keyboard').click();await p.locator('#type').fill('test');
  await p.locator('#toast').waitFor();assert.match(await p.locator('#toast').innerText(),/disabled/);await p.locator('#closekeys').click();
  }
  await p.locator('#end').click();await pause(550);
  console.log('Cycle',i+1,'passed');
  }
+ const travel={id:'lab-hotspot',ip:'127.0.0.2',personal:true,seconds:9};
+ assert((await call('travel',{...travel,personal:false})).error);
+ assert((await call('travel',{...travel,ip:'127.0.0.1'})).error);
+ assert((await call('travel',travel)).ok);
+ const trip=await call('status');
+ assert.equal(trip.profile,'lab');assert.equal(trip.travel.id,'lab-hotspot');
+ assert.equal(trip.address,'127.0.0.2');assert(trip.paired&&!trip.setup);
+ for(const op of ['revoke','setup','approve','enable','travel'])assert((await call(op,travel)).error);
+ const travelStatus=await new Promise((resolve,reject)=>{
+  const req=require('node:https').get({hostname:'127.0.0.2',localAddress:'127.0.0.1',port:httpsPort,
+   servername:'laptop.local',headers:{Host:'laptop.local:'+httpsPort},ca:ca.toString(),agent:false},
+  res=>{res.resume();resolve(res.statusCode)});
+  req.setTimeout(3000,()=>req.destroy(Error('Travel HTTPS failed')));
+  req.once('error',reject);
+ });
+ assert.equal(travelStatus,200);
+ const certPort=await fetch('http://127.0.0.2:'+(httpsPort+1)+'/',{signal:AbortSignal.timeout(2800)}).then(()=>true,()=>false);
+ assert.equal(certPort,false,'Certificate listener must stay closed during travel');
+ assert((await call('end-travel')).ok);
+ assert((await call('travel',{...travel,seconds:2})).ok);
+ await pause(2400);
+ const home=await call('status');assert(home.paired&&!home.travel&&home.address==='127.0.0.1'&&home.profile==='lab');
+ assert((await call('travel',travel)).ok);assert((await call('end-travel')).ok);
+ assert.equal((await call('status')).address,'127.0.0.1');
+ console.log('PASS travel expiry, pairing protection and home restoration');
  assert((await call('revoke')).ok);
  assert(!(await call('status')).paired);
  await p.reload();await p.getByRole('button',{name:'Check again'}).waitFor();
