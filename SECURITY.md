@@ -18,6 +18,12 @@ Travel access requires a pre-existing pairing. It binds one additional selected 
 
 A controlled network is still important. Nearby devices may see discovery traffic, send requests or try to interrupt availability. The local machine and phone must be trustworthy. Anyone physically at an unlocked laptop can use it. If you lose your phone, stop hosting immediately, return to home mode and use **Forget this phone**. Do not depend on the dark overlay for physical security.
 
+## Audio routing
+
+Each new session starts with audio capture off. Phone and Both capture Windows system sound on the default playback device. Phone also requests a temporary system mute. Local sound may return when the session closes or when you change the playback device or volume.
+
+Optional tab sync stops Windows audio capture. An authenticated request creates a temporary loopback listener for one local dashboard, with an exact origin check and separate random values for both ends. An unused invitation expires after two minutes. Chrome requires a tab selection. The dashboard disables that tab's video track and forwards only the chosen audio through the existing paired session. This does not restrict the separate desktop capture. Stopping tab audio returns to laptop output without falling back to system capture. Do not share the dashboard, its status response or the tab invitation.
+
 ## Reporting
 
 Keep pairing links, QR codes, local dashboard URLs with fragments, browser storage, identity files, passkeys, network captures and personal desktop images out of public issues. Include only the app version, general platform, a sanitized description and the result you expected.

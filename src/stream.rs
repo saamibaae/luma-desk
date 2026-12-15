@@ -9,7 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{controls::Controls, sound::Audio, video::Video};
+use crate::{
+    controls::Controls,
+    listening::{Listening, Output as AudioOutput},
+    video::Video,
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use str0m::{
@@ -516,8 +520,7 @@ struct Session<'a> {
     capture: Capture,
     metrics: Metrics,
     framer: Framer,
-    audio: Option<Audio>,
-    audio_ms: Option<u64>,
+    audio: Listening,
     origin: Instant,
     last_msg: Instant,
     check_lock: Instant,
@@ -563,30 +566,29 @@ impl Session<'_> {
                 self.framer = Framer::default();
                 self.metrics = Metrics::default();
             }
+            Some("audio") => {
+                let reply = self
+                    .audio
+                    .select(
+                        msg,
+                        self.ffmpeg,
+                        self.controls.is_none(),
+                        self.tracks.audio.is_some(),
+                    )
+                    .unwrap_or_else(|e| self.audio.failed(e));
+                return Ok(Some(reply));
+            }
+            Some("audioDelay") => self.audio.adjust(msg)?,
             _ if self.capture.switching => return Ok(None),
             Some("quality") => {
                 self.quality.set(msg)?;
                 self.ready = Some(Instant::now());
             }
-            Some("audio") if self.controls.is_some() => {
-                if msg["enabled"].as_bool().context("Invalid audio toggle")? {
-                    ensure!(
-                        self.tracks.audio.is_some(),
-                        "Reopen with an Opus audio track"
-                    );
-                    if self.audio.is_none() {
-                        self.audio = Some(Audio::start(self.ffmpeg)?);
-                    }
-                } else {
-                    self.audio = None;
-                }
-                return Ok(Some(json!({"t":"audio","enabled":self.audio.is_some()})));
-            }
             _ => {
                 return self
                     .controls
                     .as_mut()
-                    .context("Input and sound disabled during local test")?
+                    .context("Input disabled during local test")?
                     .handle(msg)
             }
         }
@@ -705,7 +707,7 @@ impl Session<'_> {
             json!({"t":"stats","width":width,"height":height,"mode":self.quality.mode,
             "transport":s.transport(),"codec":s.codec(),"mbps":s.mbps,"encoder":encoder.encoder(),
             "actualMbps":(actual*10.0).round()/10.0,"fps":fps.round(),
-            "limited":s.size<self.quality.size,"audio":self.audio.is_some(),"rtt":rtt,"loss":loss}),
+            "limited":s.size<self.quality.size,"audio":self.audio.active(),"rtt":rtt,"loss":loss}),
         )
     }
     fn tick(&mut self, rtc: &mut Rtc, now: Instant) -> Result<bool> {
@@ -797,25 +799,24 @@ impl Session<'_> {
             return Ok(true);
         }
         let ms = (now - self.origin).as_millis() as u64;
-        if let (Some((mid, pt)), Some(audio)) = (self.tracks.audio, &mut self.audio) {
-            match audio.try_frame() {
-                Ok(Some(packet)) => {
-                    let next =
-                        self.audio_ms
-                            .map_or(ms, |last| if ms > last + 100 { ms } else { last + 20 });
-                    self.audio_ms = Some(next);
+        if let Some((mid, pt)) = self.tracks.audio {
+            match self.audio.poll(self.ffmpeg, self.origin) {
+                Ok(AudioOutput::Packet(wall, stamp, bytes)) => {
                     rtc.writer(mid).context("Audio sender unavailable")?.write(
                         pt,
-                        now,
-                        MediaTime::from_millis(next),
-                        packet,
+                        wall,
+                        MediaTime::from_millis(stamp),
+                        bytes,
                     )?;
                     return Ok(true);
                 }
-                Ok(None) => {}
+                Ok(AudioOutput::State(v)) => {
+                    send(rtc, id, v)?;
+                    return Ok(true);
+                }
+                Ok(AudioOutput::Idle) => {}
                 Err(e) => {
-                    self.audio = None;
-                    send(rtc, id, json!({"t":"error","message":e.to_string()}))?;
+                    send(rtc, id, self.audio.failed(e))?;
                     return Ok(true);
                 }
             }
@@ -936,8 +937,7 @@ pub fn run(
         capture: Capture::new(now),
         metrics: Metrics::default(),
         framer: Framer::default(),
-        audio: None,
-        audio_ms: None,
+        audio: Listening::default(),
         origin: now,
         last_msg: now,
         check_lock: now,

@@ -141,6 +141,7 @@ function renderMetrics(){
   phoneMetric:'Phone · '+(sample.counter||'decoded'),controlRtt:format(ping||null,0,' ms'),
   dropLabel:raw?'Frames skipped':'Frame drops',frameDrops:format(sample.drops),
   packetLoss:format(sample.loss*100,2,'%'),jitter:format(sample.jitter,1,' ms'),
+  audioBuffer:format(sample.audioBuffer,1,' ms'),
   decodeTime:format(sample.decode,1,' ms'),queueLabel:raw?'Decode queue':'Jitter buffer',
   queueDepth:raw?format(sample.queue,0,' frames'):format(sample.buffer,1,' ms'),
   metricNote:raw?'Video rates and skips cover the last second. Queue counts pending decode requests. A dash means unavailable.':
@@ -166,11 +167,16 @@ async function report(){
  send({t:'ping',id:performance.now()});
  if(!stats.transport)return;
  try{
-  let r={};
-  if(!raw){
+  let r={},a={};
+  if(!raw||audioRoute!=='laptop'){
    const all=await current.getStats();
    if(pc!==current||generation!==epoch||ch?.readyState!=='open')return;
-   all.forEach(s=>{if(s.type==='inbound-rtp'&&(s.kind||s.mediaType)==='video')r=s});
+   all.forEach(s=>{
+    if(s.type!=='inbound-rtp')return;
+    const kind=s.kind||s.mediaType;
+    if(!raw&&kind==='video')r=s;
+    if(kind==='audio')a=s;
+   });
   }
   const counter=raw||Number.isFinite(r.framesDecoded)?'decoded':
     Number.isFinite(r.framesRendered)?'rendered':'submitted';
@@ -178,6 +184,7 @@ async function report(){
   const now={time:performance.now(),id:r.id,n,counter,lost:r.packetsLost,got:r.packetsReceived,
    shown:!raw&&video.requestVideoFrameCallback?shown:undefined,
    dropped:raw?rawDrops:r.framesDropped,bytes:raw?rawBytes:r.bytesReceived,
+   audioTime:a.jitterBufferDelay,audioCount:a.jitterBufferEmittedCount,
    decoded:r.framesDecoded,decodeTime:r.totalDecodeTime,bufferTime:r.jitterBufferDelay,emitted:r.jitterBufferEmittedCount};
   const last=previous;previous=now;
   if(!last||now.id!==last.id||counter!==last.counter){sample={};renderMetrics();return}
@@ -189,6 +196,7 @@ async function report(){
   const fps=Math.round(count/dt),actualMbps=delta(now.bytes,last.bytes)*8/1e6/dt;
   const submitted=Math.round(delta(now.shown,last.shown)/dt);
   sample={fps,counter,submitted:Number.isFinite(submitted)?submitted:undefined,actualMbps,drops,loss,jitter:r.jitter*1000,queue:decode?.decodeQueueSize,
+   audioBuffer:audioRoute==='laptop'?undefined:averageMs(now.audioTime,last.audioTime,delta(now.audioCount,last.audioCount)),
    decode:averageMs(now.decodeTime,last.decodeTime,delta(now.decoded,last.decoded)),
    buffer:averageMs(now.bufferTime,last.bufferTime,delta(now.emitted,last.emitted))};
   const message={t:'feedback',rtt:ping||undefined};
@@ -207,7 +215,7 @@ function message(e){
  case 'clipboard':$('clip').value=m.text;toast('Laptop text loaded');break;
  case 'confirm':if(confirm('Confirm '+m.action+' on the laptop? You will lose this connection.'))send({t:'system',action:m.action,nonce:m.nonce,confirm:true});break;
  case 'dark':$('dark').classList.toggle('chosen',m.on);break;
- case 'audio':$('audio').classList.toggle('chosen',m.enabled);break;
+ case 'audio':audioState(m.route,m.enabled);if(m.error)toast(m.error);break;
  case 'stream':case 'stats':
  {
  const switched=stats.transport!==m.transport;
@@ -232,8 +240,10 @@ async function connect(grant){
  if(pc!==p)return;
  const audio=e.track.kind==='audio';const el=audio?sound:video;
  el.srcObject=new MediaStream([e.track]);
- if(!audio){if('jitterBufferTarget' in e.receiver)try{e.receiver.jitterBufferTarget=0}catch{}
- el.play().catch(()=>{});playback()}
+ // Ask both receivers for the shortest viable buffer. Browser limits apply.
+ if('jitterBufferTarget' in e.receiver)try{e.receiver.jitterBufferTarget=0}catch{}
+ else if('playoutDelayHint' in e.receiver)try{e.receiver.playoutDelayHint=0}catch{}
+ if(!audio){el.play().catch(()=>{});playback()}
  };
  p.onconnectionstatechange=()=>{if(pc===p&&['failed','closed'].includes(p.connectionState))end('Connection ended. Check Wi-Fi and reconnect.')};
  p.addTransceiver('video',{direction:'recvonly'});p.addTransceiver('audio',{direction:'recvonly'});
@@ -251,9 +261,10 @@ function end(reason=''){
  if(ch?.readyState==='open'){send({t:'release'});send({t:'bye'})}
  const p=pc;pc=null;ch=null;frames=null;p?.close();
  if(frameMonitor!=null)video.cancelVideoFrameCallback?.(frameMonitor);
+ audioState('laptop',false);
  resetDecoder();video.srcObject=null;sound.srcObject=null;ctx.clearRect(0,0,canvas.width,canvas.height);
  for(const id of ['session','panel','keypad','toast'])show(id,false);
- for(const id of ['dark','audio'])$(id).classList.remove('chosen');
+ $('dark').classList.remove('chosen');
  $('clip').value='';$('type').value='';show('lobby',true);$('reason').textContent=reason;$('connect').disabled=false;
  setWindowVideo(false);
 }
@@ -261,12 +272,67 @@ window.addEventListener('pagehide',()=>{if(pc)end()});
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&pc)end('Disconnected when Chrome went into the background.')});
 $('end').onclick=()=>end();$('quality').onchange=$('codec').onchange=config;
 $('more').onclick=()=>{show('panel',true);renderMetrics()};$('close').onclick=()=>show('panel',false);
-$('audio').onclick=async()=>{
- const enabled=!$('audio').classList.contains('chosen');
- if(enabled){sound.muted=false;sound.play().catch(()=>toast('Tap audio again to allow playback'))}
- else sound.pause();
- send({t:'audio',enabled});
-};
+let audioRoute='laptop',tabLive=false,playAttempt=0;
+const routes=[...document.querySelectorAll('#audioRoutes button')];
+// Save only the timing adjustment. Every session starts on Laptop.
+try{
+ const saved=localStorage.getItem('tabDelayMs');
+ if(saved!==null&&Number.isInteger(+saved)&&+saved>=0&&+saved<=500){
+  $('syncDelay').value=saved;$('delayValue').textContent=saved+' ms';
+ }
+}catch{}
+function audioState(route,enabled){
+ audioRoute=route;tabLive=route==='tab'&&enabled;
+ if(route==='laptop'){
+  playAttempt++;sound.muted=true;sound.pause();
+  $('audioBuffer').textContent='—';
+ }
+ const mode=route==='tab'?'both':route;
+ for(const b of routes){
+  const selected=b.dataset.route===mode;
+  b.classList.toggle('chosen',selected);b.setAttribute('aria-pressed',String(selected));
+ }
+ show('tabSync',mode==='both');show('syncSettings',tabLive);
+ $('tabSync').textContent=route==='tab'?(tabLive?'Stop tab sync':'Cancel tab sync'):'Sync a Chrome tab';
+ $('audioNote').textContent={
+  laptop:'Choose Phone to mute the laptop temporarily, or Both to hear both devices.',
+  phone:'Laptop mute requested. If your phone goes silent too, choose Both. Manual volume changes take priority.',
+  both:'The phone may play slightly later. For YouTube, sync a Chrome tab to adjust the laptop timing.',
+  tab:tabLive?'Playing the selected Chrome tab on both devices. Keep laptop settings open.':
+   'Within two minutes, open Luma Desk Switch → Open settings on the laptop. Choose Share tab audio, then your YouTube tab with audio enabled.'
+ }[route];
+}
+function routeAudio(route){
+ if(ch?.readyState!=='open')return;
+ const attempt=++playAttempt,current=pc;
+ if(route==='laptop'){
+  sound.muted=true;sound.pause();
+ }else{
+  if(!sound.srcObject?.getAudioTracks().length){toast('Reconnect to enable phone audio');return}
+  // Play inside the user gesture. Waiting for the first packet here would
+  // deadlock browsers that resolve play only when audio actually starts.
+  sound.muted=false;
+  sound.play().catch(()=>{
+   if(pc!==current||attempt!==playAttempt)return;
+   routeAudio('laptop');toast('Phone playback was blocked. Tap Phone or Both to retry.');
+  });
+ }
+ send({t:'audio',route,delay:Number($('syncDelay').value)});
+}
+for(const b of routes)b.onclick=()=>routeAudio(b.dataset.route);
+$('tabSync').onclick=()=>routeAudio(audioRoute==='tab'?'laptop':'tab');
+function adjustDelay(step=0){
+ const slider=$('syncDelay');
+ if(step)slider.value=String(Number(slider.value)+step);
+ $('delayValue').textContent=slider.value+' ms';
+ if(step)saveDelay();
+ if(tabLive)send({t:'audioDelay',delay:Number(slider.value)});
+}
+function saveDelay(){try{localStorage.setItem('tabDelayMs',$('syncDelay').value)}catch{}}
+$('syncDelay').onchange=saveDelay;
+$('syncDelay').oninput=()=>adjustDelay();
+$('lessDelay').onclick=()=>adjustDelay(-1);
+$('moreDelay').onclick=()=>adjustDelay(1);
 $('dark').onclick=()=>send({t:'dark',on:!$('dark').classList.contains('chosen')});
 $('brightness').onchange=e=>send({t:'brightness',value:+e.target.value});
 $('getclip').onclick=()=>send({t:'clipboard'});

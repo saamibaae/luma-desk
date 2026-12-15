@@ -4,6 +4,15 @@
 <section class="hero"><div><small>Windows host</small><h1 id="title">Your laptop</h1><p id="hint">Checking the local connection…</p></div>
 <div class="art" aria-hidden="true"><div class="monitor"></div><div class="air"></div><div class="device"></div></div></section>
 <div id="notice" class="notice" role="alert" hidden></div>
+<section id="tabAudio" class="card" aria-labelledby="tabTitle" hidden>
+<small>Both sync requested by your paired phone</small>
+<h2 id="tabTitle">Play one tab on both devices</h2>
+<p>In Chrome, choose your YouTube or other media tab and turn on <b>Share tab audio</b>. Chrome also asks for video. This audio link disables that video track and never uses your microphone. Your existing screen share continues separately.</p>
+<p>Keep this panel open. Adjust the laptop’s playback delay from your phone.</p>
+<div class="row between"><span id="tabStatus" role="status"></span><output id="tabDelay" aria-label="Laptop playback delay" hidden></output></div>
+<button class="primary" id="tabStart">Share tab audio</button>
+<button class="danger" id="tabStop" hidden>Stop sharing audio</button>
+</section>
 <section id="travel" class="card" hidden>
 <h2>Personal hotspot</h2>
 <div id="travelChoose">

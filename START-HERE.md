@@ -43,7 +43,7 @@ Open the bookmark, tap **Connect** and approve the passkey using Face ID or your
 | Drag or scroll | Choose **Drag** and swipe once. Scroll with two fingers at normal zoom. |
 | Inspect small text | Pinch to zoom. Pan with two fingers. **Fit** restores the full desktop. |
 | Type or send shortcuts | Open **Keys**. Tap a modifier and the next key, or use a physical keyboard. Some system shortcuts stay on iOS. |
-| Hear laptop audio | Choose **Controls → Phone audio**. The laptop may still play audio locally. |
+| Choose where sound plays | Under **Controls → Audio output**, choose **Laptop**, **Phone** or **Both**. See [audio timing](#audio-timing) for YouTube. |
 | Darken the panel | Choose **Controls → Dark screen**. This requests a black local overlay excluded from capture. Tap it again to restore. |
 | Recover a dark or stalled display | Choose **Controls → Wake display** to ask Windows to light the panel once. A sleeping or locked PC still needs local attention. |
 | Tune picture quality | Leave **Auto** on initially. The target starts at 1920 × 1200 and 60 FPS, then adapts up to 2880 × 1800. Select 1920 × 1200 to cap it there. |
@@ -57,6 +57,21 @@ Open the bookmark, tap **Connect** and approve the passkey using Face ID or your
 **Dark screen is visual only.** It does not cut power to the panel, lock Windows, guarantee a hidden pointer or block local input. Windows and graphics drivers can wake the panel or stop rendering while it is off. Test it in person first. If the phone also turns black, turn off Dark screen or disconnect locally. Protected content, administrator prompts and the lock screen are outside the supported desktop.
 
 Connecting from a new browser, clearing site data or losing the passkey requires **Forget this phone** and pairing again. A passkey alone cannot replace the paired browser's local key. Returning Chrome to the background ends a session as a privacy precaution.
+
+## Audio timing
+
+Every session starts on **Laptop**. No audio encoder runs while you use this setting. **Phone** sends system sound to the paired browser and temporarily mutes the default Windows output. **Both** keeps Windows playback and sends the same sound to the phone. It can take a few moments for the browser's audio buffer to settle. The phone can still sound slightly late because its audio has to cross the network.
+
+For a YouTube video in desktop Chrome, you can delay just that tab on the laptop to match the phone.
+
+1. Choose **Both → Sync a Chrome tab** on the phone. This pauses system audio streaming and opens a two-minute window to select the tab.
+2. Open **Luma Desk Switch → Open settings** on the laptop. Click **Share tab audio** in desktop Chrome. Select your YouTube tab with audio enabled. The Chrome picker requests video too. Luma Desk disables that tab video track and continues its existing desktop stream separately.
+3. Keep the settings tab open. Start with **50 ms**. If you hear the phone second, raise **Laptop delay**. If you hear the laptop second, lower it. Use the plus and minus buttons for single milliseconds. The phone remembers this setting. Recheck after changing audio output devices, especially Bluetooth.
+4. Choose **Stop tab sync** or stop sharing in Chrome to return to **Laptop**. Closing the dashboard also ends tab audio. Other apps keep playing locally. Regular **Phone** and **Both** work with the laptop settings tab closed.
+
+The slider adjusts sound on the laptop only. It leaves video timing alone. This is manual alignment for one tab, so an exact match can drift as Wi-Fi or device buffering changes. **Performance → Audio buffer** shows the receiver's recent average jitter buffer time when available. It excludes speaker output and other delays.
+
+When you leave **Phone**, Luma Desk restores the mute it applied unless something else changed the endpoint volume or mute. It leaves a pre-existing mute alone. If Windows, the tray app or the audio driver crashes, check Windows mute manually. If your driver also silences the phone when the laptop is muted, use **Both**. Changing Windows audio devices may require selecting **Laptop** and enabling audio again.
 
 ## If something does not work
 

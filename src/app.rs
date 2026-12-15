@@ -111,6 +111,7 @@ fn asset(path: &str, admin: bool) -> Result<Reply> {
     let (mime, body) = match (path, admin) {
         ("/", true) => ("text/html", include_str!("../web/admin.html")),
         ("/admin.js", true) => ("text/javascript", include_str!("../web/admin.js")),
+        ("/tab.js", true) => ("text/javascript", include_str!("../web/tab.js")),
         ("/", false) => ("text/html", include_str!("../web/index.html")),
         ("/phone.js", false) => ("text/javascript", include_str!("../web/phone.js")),
         ("/style.css", _) => ("text/css", include_str!("../web/style.css")),
@@ -365,6 +366,9 @@ impl App {
  "remote":format!("https://{}:{HTTPS}/",self.host),"fingerprint":fingerprint(&s.identity.ca),"expires":s.identity.expires,
  "paired":s.identity.credential.is_some(),"peer":s.access.active.as_ref().map(|a|a.peer),
  "ffmpeg":ffmpeg().is_ok(),"lab":lab(),"paused":s.paused});
+                if let Some(active) = &s.access.active {
+                    response["tab"] = active.tab();
+                }
                 if let Some(t) = &s.travel {
                     response["travel"] = json!({"id":t.lan.id,"name":t.lan.name,"ip":t.lan.ip,
                         "seconds":t.until.saturating_duration_since(Instant::now()).as_secs()});

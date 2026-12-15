@@ -99,14 +99,20 @@ fn read(r: &mut impl Read, host: &str, origin: &str) -> Result<Request> {
         admin,
     })
 }
-fn write(s: &mut impl Write, code: &str, response: Reply) -> Result<()> {
+fn write(s: &mut impl Write, code: &str, response: Reply, admin: bool) -> Result<()> {
     let Reply(mime, bytes) = response;
     let attachment = if mime == "application/x-x509-ca-cert" {
         "Content-Disposition: attachment; filename=\"Luma-Desk.cer\"\r\n"
     } else {
         ""
     };
-    write!(s,"HTTP/1.1 {code}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{attachment}Cache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\n\r\n",bytes.len())?;
+    // Only the local dashboard HTML can connect to the temporary tab relay.
+    let tab = if admin && mime.starts_with("text/html") {
+        " ws://127.0.0.1:*"
+    } else {
+        ""
+    };
+    write!(s,"HTTP/1.1 {code}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{attachment}Cache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'self'; connect-src 'self'{tab}; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\n\r\n",bytes.len())?;
     s.write_all(&bytes)?;
     s.flush()?;
     Ok(())
@@ -133,6 +139,7 @@ fn handle(
             &mut s,
             "400 Bad Request",
             Reply::json(json!({"error":"Request rejected"})),
+            false,
         );
     };
     let result = match port {
@@ -141,7 +148,7 @@ fn handle(
         _ => app.remote(req, peer, lan.unwrap()),
     };
     match result {
-        Ok(v) => write(&mut s, "200 OK", v),
+        Ok(v) => write(&mut s, "200 OK", v, port == ADMIN),
         Err(e) => {
             let message = if port == ADMIN || crate::lab() {
                 format!("{e:#}")
@@ -152,6 +159,7 @@ fn handle(
                 &mut s,
                 "403 Forbidden",
                 Reply::json(json!({"error":message})),
+                false,
             )
         }
     }

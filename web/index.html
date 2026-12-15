@@ -8,7 +8,7 @@
 <section id="session" hidden>
 <div id="glass"><div id="screen"><video id="video" muted autoplay playsinline disablepictureinpicture></video><canvas id="canvas" hidden></canvas></div>
 <div id="loading">Connecting securely…</div></div>
-<audio id="sound" playsinline autoplay></audio>
+<audio id="sound" playsinline muted></audio>
 <div id="dock">
 <button id="mode">Touch</button><button id="drag">Drag</button><button id="keyboard">Keys</button><button id="fit">Fit</button><button id="more">Controls</button><button id="end" class="danger">End</button>
 </div>
@@ -30,10 +30,26 @@
 <div><dt>Decode time</dt><dd id="decodeTime">—</dd></div>
 <div><dt id="queueLabel">Jitter buffer</dt><dd id="queueDepth">—</dd></div>
 <div><dt>Submitted</dt><dd id="submittedFps">—</dd></div>
+<div><dt>Audio buffer</dt><dd id="audioBuffer">—</dd></div>
 </dl>
 <p id="metricNote"></p><p>Control RTT measures a message round trip. Use the desktop response test to measure tap-to-screen delay.</p>
 </details>
-<div class="row wrap"><button id="dark">Dark screen</button><button id="audio">Phone audio</button><button id="right">Right click</button><button id="wake">Wake display</button></div>
+<div class="row wrap"><button id="dark">Dark screen</button><button id="right">Right click</button><button id="wake">Wake display</button></div>
+<h3 id="audioTitle">Audio output</h3>
+<div id="audioRoutes" role="group" aria-labelledby="audioTitle">
+<button id="laptopAudio" data-route="laptop" aria-pressed="true" class="chosen">Laptop</button>
+<button id="audio" data-route="phone" aria-pressed="false">Phone</button>
+<button id="bothAudio" data-route="both" aria-pressed="false">Both</button>
+</div>
+<p id="audioNote" role="status">Choose Phone to mute the laptop temporarily, or Both to hear both devices.</p>
+<button id="tabSync" hidden>Sync a Chrome tab</button>
+<div id="syncSettings" hidden>
+<label class="row between" for="syncDelay">Laptop delay <output id="delayValue" for="syncDelay">50 ms</output></label>
+<div class="row"><button id="lessDelay" aria-label="Decrease laptop delay by one millisecond">−</button>
+<input type="range" id="syncDelay" min="0" max="500" step="1" value="50">
+<button id="moreDelay" aria-label="Increase laptop delay by one millisecond">+</button></div>
+<p>Phone sounds late? Increase the laptop delay. Laptop sounds late? Decrease it.</p>
+</div>
 <h3>Stream</h3><div class="row"><select id="quality" aria-label="Resolution"><option value="auto">Auto · 60 FPS</option><option value="1080p">1728 × 1080</option><option value="1200p">1920 × 1200</option><option value="1600p">2560 × 1600</option><option value="native">2880 × 1800</option></select><select id="codec" aria-label="Codec"><option value="auto">Auto codec</option><option value="h264">H.264</option><option value="hevc">HEVC</option></select></div>
 <p id="details"></p>
 <h3>Desktop view</h3>

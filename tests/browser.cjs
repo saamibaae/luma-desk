@@ -129,6 +129,36 @@ async function main(){
  await p.waitForFunction(()=>['hostFps','phoneFps','phoneRate'].every(k=>Number(document.getElementById(k).textContent)>0));
  await p.waitForFunction(()=>stats.transport==='frames'||!video.requestVideoFrameCallback||parseInt(document.getElementById('submittedFps').textContent,10)>0);
  await shot(p,'controls');
+ assert(await p.evaluate(()=>audioRoute==='laptop'&&sound.paused&&sound.muted));
+ const audioStats=()=>p.evaluate(async()=>{
+  const s=Array.from((await pc.getStats()).values()).find(s=>s.type==='inbound-rtp'&&s.kind==='audio');
+  return {packets:s?.packetsReceived||0,energy:s?.totalAudioEnergy||0,seconds:s?.totalSamplesDuration||0,buffer:sample.audioBuffer};
+ });
+ const waitRoute=route=>p.waitForFunction(r=>audioRoute===r,route,{timeout:5000});
+ assert.equal((await audioStats()).packets,0);
+ await p.locator('#audio').click();await waitRoute('phone');
+ await p.waitForFunction(()=>!sound.paused&&sound.readyState>=2&&Number.isFinite(sample.audioBuffer),null,{timeout:8500});
+ const a0=await audioStats();await pause(1600);const a1=await audioStats();
+ console.log('Synthetic phone audio',a0,a1);
+ assert(a1.packets-a0.packets>110&&a1.seconds-a0.seconds>1&&a1.energy>a0.energy);
+ await p.locator('#bothAudio').click();await waitRoute('both');
+ assert(await p.evaluate(()=>!sound.muted&&!sound.paused));
+ await p.locator('#laptopAudio').click();await waitRoute('laptop');
+ assert(await p.evaluate(()=>sound.muted&&sound.paused));await pause(250);
+ const stopped=await audioStats();await pause(350);assert.equal((await audioStats()).packets,stopped.packets);
+ await p.locator('#bothAudio').click();await waitRoute('both');
+ await pause(500);assert((await audioStats()).packets>stopped.packets);
+ console.log('PASS laptop, phone, both, stop, and restart with simulated endpoint mute');
+ await p.locator('#tabSync').click();await waitRoute('tab');
+ await testTabAudio(page,p,call,pause);
+ await p.evaluate(()=>{
+  const original=sound.play.bind(sound);
+  sound.play=()=>{sound.play=original;return Promise.reject(Error('Simulated playback failure'))};
+ });
+ await p.locator('#audio').click();
+ await p.waitForFunction(()=>document.getElementById('toast').textContent.includes('playback was blocked'));
+ await pause(500);assert(await p.evaluate(()=>audioRoute==='laptop'&&sound.paused&&sound.muted));
+ await p.locator('#performance summary').click();
  await p.locator('#windowVideo').click();
  await p.waitForFunction(()=>!document.getElementById('windowVideo').disabled&&document.getElementById('toast').textContent.includes('disabled'));
  assert(await p.locator('#viewTools').isVisible());
@@ -197,3 +227,94 @@ async function main(){
  }
 }
 main().catch(e=>{console.error(e.message.replace(/[\w-]{43}/g,'[redacted]'));process.exitCode=1});
+
+async function testTabAudio(page,p,call,pause){
+ // Do not focus the dashboard. Hiding the phone page ends the session.
+ let status=await call('status');
+ for(let i=0;!status.tab&&i<60;i++){
+  await pause(100);
+  status=await call('status');
+ }
+ assert(status.lab&&status.peer==='127.0.0.1'&&status.tab,'Missing loopback tab invitation');
+ assert(status.tab.proof&&status.tab.key&&status.tab.proof!==status.tab.key,'Missing independent server proof');
+ try{
+  await page.evaluate(async()=>{
+   const devices=navigator.mediaDevices,NativeContext=window.AudioContext;
+   const previous=Object.getOwnPropertyDescriptor(devices,'getDisplayMedia');
+   // Use a silent rendering sink for the generated signal and laptop monitor.
+   // Never connect to a microphone, real tab or system capture source.
+   if(!('sinkId' in NativeContext.prototype))throw Error('Chrome silent AudioContext sink required');
+   const fake=window.__tabLab={};
+   fake.release=async()=>{
+    stopTab();
+    fake.video?.stop();fake.audio?.stop();fake.tone?.stop();
+    if(fake.ctx)await fake.ctx.close();
+    window.AudioContext=NativeContext;
+    if(previous)Object.defineProperty(devices,'getDisplayMedia',previous);
+    else delete devices.getDisplayMedia;
+    delete window.__tabLab;
+   };
+   window.AudioContext=class extends NativeContext{
+    constructor(opts){super({...opts,sinkId:{type:'none'}})}
+   };
+   fake.pick=async options=>{
+    if(!options.audio?.suppressLocalAudioPlayback||options.systemAudio!=='exclude'||
+       options.selfBrowserSurface!=='exclude'||options.video?.displaySurface!=='browser')
+     throw Error('Expected tab-only sharing');
+    const ctx=fake.ctx=new AudioContext({sampleRate:48000});
+    const out=fake.out=ctx.createMediaStreamDestination();
+    const tone=fake.tone=ctx.createOscillator();
+    tone.frequency.value=440;
+    tone.connect(out);tone.start();
+    const canvas=fake.canvas=document.createElement('canvas');
+    canvas.width=canvas.height=16;
+    canvas.getContext('2d').fillRect(0,0,16,16);
+    const video=fake.video=canvas.captureStream(1).getVideoTracks()[0];
+    const audio=fake.audio=out.stream.getAudioTracks()[0];
+    video.getSettings=()=>({displaySurface:'browser'});
+    audio.getSettings=()=>({suppressLocalAudioPlayback:true});
+    await ctx.resume();
+    return new MediaStream([video,audio]);
+   };
+   Object.defineProperty(devices,'getDisplayMedia',{value:fake.pick,configurable:true});
+   await update();
+  });
+  await page.locator('#tabStart').waitFor();
+  await page.locator('#tabStart').evaluate(button=>{
+   if(!window.__tabLab||navigator.mediaDevices.getDisplayMedia!==window.__tabLab.pick)
+    throw Error('Synthetic picker required');
+   button.click();
+  });
+  await page.locator('#tabDelay').waitFor();
+  assert(await page.evaluate(()=>!window.__tabLab.video.enabled));
+  await p.waitForFunction(()=>audioRoute==='tab'&&tabLive,null,{polling:100});
+  console.log('Chrome supports tab playback suppression',await page.evaluate(()=>!!navigator.mediaDevices.getSupportedConstraints().suppressLocalAudioPlayback));
+  const samples=()=>p.evaluate(async()=>{
+    const reports=[...(await pc.getStats()).values()];
+    const a=reports.find(s=>s.type==='inbound-rtp'&&s.kind==='audio');
+    const v=reports.find(s=>s.type==='inbound-rtp'&&s.kind==='video');
+    return {ms:performance.now(),packets:a?.packetsReceived,energy:a?.totalAudioEnergy,decoded:(v?.framesDecoded||0)+decoded,shown,buffer:sample.audioBuffer};
+  });
+  await pause(700);
+  const start=await samples();
+  await p.locator('#syncDelay').evaluate(slider=>{
+   slider.value='95';
+   for(const kind of ['input','change'])slider.dispatchEvent(new Event(kind,{bubbles:true}));
+  });
+  await page.waitForFunction(()=>document.getElementById('tabDelay').textContent==='95 ms laptop delay',null,{polling:100});
+  await pause(Number(process.env.AUDIO_SECONDS||3)*1000);
+  const end=await samples(),seconds=(end.ms-start.ms)/1000;
+  const packets=(end.packets-start.packets)/seconds,fps=(end.decoded-start.decoded)/seconds;
+  console.log('Tab audio stream', {seconds,packets,fps,energy:end.energy-start.energy,buffer:end.buffer});
+  assert(end.energy-start.energy>seconds*.02&&packets>75&&packets<125,'Synthetic tab source did not reach the phone');
+  assert(fps>45,'Video stalled during tab sync');
+  await page.locator('#tabStop').click();
+  await p.waitForFunction(()=>audioRoute==='laptop',null,{polling:100});
+  assert(await page.evaluate(()=>[window.__tabLab.video,window.__tabLab.audio].every(t=>t.readyState==='ended')));
+  assert.equal((await call('status')).peer,'127.0.0.1');
+  assert(await p.evaluate(()=>pc?.connectionState==='connected'&&!document.getElementById('session').hidden));
+  console.log('PASS synthetic tab audio, live delay update, stop and continued session');
+ }finally{
+  await page.evaluate(()=>window.__tabLab?.release());
+ }
+}

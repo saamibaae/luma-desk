@@ -25,6 +25,11 @@ header{border-bottom:1px solid var(--line);padding-bottom:23px}.brand{font-size:
 .card,.notice{padding:25px 28px;background:var(--card);border:1px solid var(--line);border-radius:20px;margin-bottom:16px}
 .notice,#reason{color:#ffd7a6}.notice{background:#30291d;padding:14px 20px}
 .card p{max-width:65ch}.card p+button,.card p+.row{margin-top:16px}
+.admin #tabAudio{border-color:#506548}
+.admin #tabTitle{margin-top:5px}
+.admin #tabAudio .row{flex-wrap:wrap;margin-bottom:14px}
+.admin #tabStatus{font-size:.92rem;flex:1 1 15rem}
+.admin #tabDelay{color:var(--pop);font-variant-numeric:tabular-nums}
 strong{display:block;font-size:1.43rem;font-weight:560;letter-spacing:-.04em;overflow-wrap:anywhere}
 #net{flex:1}.instruction{display:flex;align-items:flex-start;gap:26px;margin-top:22px;padding-top:24px;border-top:1px solid var(--line)}
 .instruction img{width:164px;max-width:42%;border-radius:12px}
@@ -77,3 +82,8 @@ video,canvas{display:block;width:100%;height:100%;object-fit:contain}
 #testbar{position:absolute;bottom:max(14px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);background:#151e1b;border:1px solid var(--line);padding:9px;border-radius:16px;display:flex;gap:8px;width:max-content;max-width:95vw}
 #sample{touch-action:none}#sample:active{filter:none}
 #sample.active{background:#fff;color:#151e1b}
+#audioRoutes{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}
+#panel #audioRoutes button{padding:8px 3px}
+#syncDelay{flex:1;padding:0;accent-color:var(--pop);height:44px}
+#syncSettings button{min-width:44px}
+#delayValue{color:var(--pop);font-variant-numeric:tabular-nums}

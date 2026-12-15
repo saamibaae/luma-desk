@@ -6,6 +6,10 @@ The Rust host runs in the Windows tray. **You can close the laptop browser after
 
 [Setup and controls](START-HERE.md) · [Build and test](#build-on-windows) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md)
 
+## New in 0.2.1
+
+**Controls → Audio output** offers Laptop, Phone and Both. Audio uses 10 ms Opus packets with bounded queues. Phone temporarily mutes the default laptop output. Both can use [optional Chrome tab sync](START-HERE.md#audio-timing) for YouTube with a remembered 0–500 ms laptop delay. Only this optional mode requires the laptop dashboard to stay open.
+
 ## New in 0.2
 
 - **Travel access** keeps the saved home network intact. Choose your own Private hotspot for up to two hours in the laptop dashboard. Only the browser already paired at home can authenticate.
@@ -47,7 +51,7 @@ The build script stages an unsigned Windows package in a new `dist\Luma-Desk-Win
 
 ## Isolated browser test
 
-Use Node 24 and Chrome. The test requires a separate build with synthetic video, loopback listeners on alternate ports, a temporary browser profile, a virtual passkey authenticator, and no real input or audio. Install Playwright locally for this test only.
+Use Node 24 and Chrome. The test uses synthetic video and audio, loopback listeners on alternate ports, a temporary browser profile and a virtual passkey authenticator. It simulates mute and the tab picker without opening Windows audio capture. Install Playwright locally for this test only.
 
 ```powershell
 npm install --no-save --ignore-scripts playwright@1.65.0
