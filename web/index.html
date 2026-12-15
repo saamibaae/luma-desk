@@ -1,0 +1,30 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#101514"><title>Luma Desk</title><link rel="icon" href="/logo.svg"><link rel="stylesheet" href="/style.css"><script defer src="/phone.js"></script></head>
+<body class="phone">
+<main id="lobby"><header><span class="brand"><img src="/logo.svg" alt="">Luma Desk</span><span class="pill online">Local Wi-Fi</span></header>
+<section class="intro"><div class="art" aria-hidden="true"><div class="monitor"></div><div class="air"></div><div class="device"></div></div>
+<small>Windows desktop</small><h1 id="heading">Your laptop</h1><p id="help">Checking your paired browser…</p>
+<button id="connect" class="primary" disabled>Connect</button><p id="reason" role="alert"></p></section>
+<footer>Encrypted connection &nbsp; · &nbsp; Home network only</footer></main>
+<section id="session" hidden>
+<div id="glass"><div id="screen"><video id="video" muted autoplay playsinline disablepictureinpicture></video><canvas id="canvas" hidden></canvas></div>
+<div id="loading">Connecting securely…</div></div>
+<audio id="sound" playsinline autoplay></audio>
+<div id="dock">
+<button id="mode">Touch</button><button id="drag">Drag</button><button id="keyboard">Keys</button><button id="fit">Fit</button><button id="more">Controls</button><button id="end" class="danger">End</button>
+</div>
+<div id="keypad" hidden>
+<div class="row strip" id="shortcuts"></div><div class="row"><input id="type" aria-label="Type on laptop" placeholder="Type on laptop" autocorrect="off" autocapitalize="off" spellcheck="false"><button id="enter">Enter</button><button id="closekeys">Done</button></div>
+</div>
+<div id="panel" hidden><div class="row between"><h2>Controls</h2><button id="close">Done</button></div>
+<p id="stats" aria-live="off">Waiting for video</p><div class="row wrap"><button id="dark">Dark screen</button><button id="audio">Phone audio</button><button id="right">Right click</button><button id="wake">Wake display</button></div>
+<h3>Stream</h3><div class="row"><select id="quality" aria-label="Resolution"><option value="auto">Auto · 60 FPS</option><option value="1080p">1728 × 1080</option><option value="1200p">1920 × 1200</option><option value="1600p">2560 × 1600</option><option value="native">2880 × 1800</option></select><select id="codec" aria-label="Codec"><option value="auto">Auto codec</option><option value="h264">H.264</option><option value="hevc">HEVC</option></select></div>
+<p id="details"></p>
+<h3>Media</h3><div class="row wrap" id="media"></div>
+<label for="brightness">Laptop brightness</label><input type="range" id="brightness" min="0" max="100" value="50">
+<h3>Launch</h3><div class="row wrap" id="apps"></div>
+<h3>Clipboard</h3><textarea id="clip" placeholder="Text to copy between devices" rows="2"></textarea><div class="row wrap"><button id="getclip">Read laptop</button><button id="putclip">Send to laptop</button><button id="copyclip">Copy here</button></div>
+<h3>Power</h3><div id="power" class="row wrap"></div>
+<p>Lock or sleep ends access until the laptop is awake and unlocked again.</p>
+<h3>Response test</h3><p>For a physical latency measurement, turn off Dark screen. Record your tap and the changing Windows color patch with a second camera in slow motion.</p><button id="latency">Start response test</button><h3>Gestures</h3><p>Tap to click, hold for a right click, and scroll with two fingers. Pinch to zoom. With zoom on, move two fingers to pan. Choose Drag to hold the left button for your next swipe. Tap Touch to switch to a relative trackpad.</p>
+</div>
+<div id="testbar" hidden><button id="sample" class="primary">Tap to change color</button><button id="finish">Finish</button></div><div id="toast" hidden role="alert"></div></section></body></html>

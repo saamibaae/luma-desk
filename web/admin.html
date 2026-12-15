@@ -1,0 +1,17 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Luma Desk · Laptop</title><link rel="icon" href="/logo.svg"><link rel="stylesheet" href="/style.css"><script defer src="/admin.js"></script></head>
+<body class="admin"><main><header><span class="brand"><img src="/logo.svg" alt="">Luma Desk</span><span id="state" class="pill">Checking</span></header>
+<section class="hero"><div><small>Windows host</small><h1 id="title">Your laptop</h1><p id="hint">Checking the local connection…</p></div>
+<div class="art" aria-hidden="true"><div class="monitor"></div><div class="air"></div><div class="device"></div></div></section>
+<div id="notice" class="notice" role="alert" hidden></div>
+<section id="home" class="card" hidden><h2>Choose your home network</h2><p>Only the selected Windows Private network can reach your laptop. Other devices still need your approval and a passkey.</p><div class="row"><select aria-label="Network" id="net"></select><button class="primary" id="enable">Enable on this network</button></div></section>
+<section id="live" hidden><div class="card"><div class="row between"><div><small>Open in iPhone Chrome</small><strong id="address"></strong><p id="netname"></p></div><button class="primary" id="setup">Pair iPhone</button><button class="danger" id="disconnect" hidden>Disconnect</button></div></div>
+<div id="instructions" class="card" hidden>
+<h2>Pair this iPhone</h2><p>These codes expire after 10 minutes. Keep this panel open until you approve the phone.</p>
+<div class="instruction"><img id="certqr" alt="Certificate code"><div><h3>1 &nbsp; Trust your laptop once</h3><p>Scan the first code in Safari. Open Settings → General → VPN &amp; Device Management and review the downloaded profile. In More Details, compare its SHA-256 fingerprint with the value below before installing. If they differ, cancel.</p><code id="fingerprint"></code><p>After installation, open General → About → Certificate Trust Settings. Turn on trust for the matching Luma Desk certificate only. This certificate expires on <span id="expires"></span>.</p></div></div>
+<div class="instruction"><img id="pairqr" alt="Pairing code"><div><h3>2 &nbsp; Pair in Chrome</h3><p>Use Chrome’s QR scanner for the second code. Choose Pair iPhone and create a passkey. Keep the same browser profile for future visits. Skip step one if the certificate is already trusted.</p><button id="copy">Copy private pairing link</button></div></div></div>
+<div id="pending" class="card" hidden><small>Verify this code on your iPhone</small><h2 id="code"></h2><p id="from"></p><div class="row"><button id="approve" class="primary">Codes match · Approve</button><button class="danger" id="reject">Reject</button></div></div>
+<div class="card" id="paired" hidden><h2>Paired browser</h2><p>Open the bookmarked address on your iPhone and verify with your passkey. Leave Windows unlocked. PowerToys Awake can keep the system available while the screen goes dark.</p><button id="revoke">Forget this phone</button></div>
+</section>
+<footer><span>Emergency disconnect &nbsp; <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F11</kbd></span><button id="disable" hidden>Disable hosting</button></footer>
+</main></body></html>
