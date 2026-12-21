@@ -4,63 +4,146 @@ const b64=buf=>btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g,'
 const bytes=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
 const pair=new URLSearchParams(location.hash.slice(1)).get('pair');
 history.replaceState(null,'','/');
-let binding,checkTimer,ready=false;
-async function api(name,data={}){
- const res=await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({binding,...data}),signal:AbortSignal.timeout(16000)});
- const reply=await res.json();if(!res.ok)throw Error(reply.error);return reply;
+let binding,checkTimer,ready=null,approval=null,flow=null;
+// One owner for all activity from a tap. Dropped promises must never advance
+// to the next request or end a newer connection, even if iOS ignores abort.
+function cancelFlow(){
+ const old=flow;flow=null;clearTimeout(checkTimer);
+ if(old){clearTimeout(old.timer);old.controller.abort()}
 }
-async function verify(create){
- const {id,options}=await api(create?'register':'login',{pair});
+function watch(a,ms,reason){
+ clearTimeout(a.timer);a.until=Date.now()+ms;a.reason=reason;
+ a.timer=setTimeout(()=>{if(flow===a)end(reason)},ms);
+}
+function beginFlow(ms,reason){
+ cancelFlow();
+ const a=flow={controller:new AbortController()};
+ watch(a,ms,reason);return a;
+}
+function requireActive(a){
+ if(flow!==a||document.hidden)throw Error('Interrupted. Tap to try again.');
+ if(Date.now()>=a.until)throw Error(a.reason);
+}
+async function api(name,data={},a){
+ if(a)requireActive(a);
+ const req=new AbortController(),abort=()=>req.abort();
+ const timeout=setTimeout(abort,name==='paired'?3000:16000);
+ a?.controller.signal.addEventListener('abort',abort);
+ try{
+  const res=await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({binding,...data}),signal:req.signal,cache:'no-store',redirect:'error'});
+  if(!res.ok){
+   const reply=await res.json().catch(()=>null);
+   throw Object.assign(Error(reply?.error||'The laptop did not accept the request.'),{status:res.status});
+  }
+  return await res.json();
+ }finally{
+  clearTimeout(timeout);a?.controller.signal.removeEventListener('abort',abort);
+ }
+}
+async function verify(create,a){
+ const {id,options}=await api(create?'register':'login',{pair: create?pair:undefined},a);
+ requireActive(a);
  options.challenge=bytes(options.challenge);
  if(options.user)options.user.id=bytes(options.user.id);
  for(const desc of options.allowCredentials||options.excludeCredentials||[])desc.id=bytes(desc.id);
- const cred=await navigator.credentials[create?'create':'get']({publicKey:options});
+ // A native passkey sheet can briefly hide Chrome. Only that step may
+ // survive visibility changes. Never submit a response from a hidden tab.
+ watch(a,70000,'Passkey verification timed out. Try again.');
+ a.prompt=true;
+ const cred=await navigator.credentials[create?'create':'get']({publicKey:options,signal:a.controller.signal});
+ const until=Date.now()+1000;
+ while(flow===a&&document.hidden&&Date.now()<until)await new Promise(resolve=>setTimeout(resolve,50));
+ requireActive(a);
+ if(Date.now()>=until)throw Error('Passkey interrupted. Tap to try again.');
+ a.prompt=false;$('connect').disabled=true;
  const r=cred.response, response={id:b64(cred.rawId),clientDataJSON:b64(r.clientDataJSON)};
  if(create)Object.assign(response,{attestationObject:b64(r.attestationObject),transports:r.getTransports?.()||[]});
  else Object.assign(response,{authenticatorData:b64(r.authenticatorData),signature:b64(r.signature),userHandle:r.userHandle?b64(r.userHandle):null});
- return api('finish',{id,response});
+ watch(a,18000,'Verification timed out. Try again.');
+ return api('finish',{id,response},a);
 }
 function present(a,b,button){
  $('heading').textContent=a;$('help').textContent=b;$('connect').textContent=button||'Connect';show('connect',!!button);$('connect').disabled=!button;
 }
-async function check(){
- clearTimeout(checkTimer);
- try{
- if(!isSecureContext||!window.PublicKeyCredential)throw Error('Use the trusted HTTPS address in Chrome to enable passkeys.');
- binding=localStorage.getItem('device')||b64(crypto.getRandomValues(new Uint8Array(32)));
- localStorage.setItem('device',binding);
- ready=(await api('paired')).paired;
+function showLobby(){
+ show('session',false);show('lobby',true);
  if(ready)present('Your laptop','Unlock your desktop stream with your passkey.','Connect');
+ else if(approval)present(approval.code,'Match this code in Luma Desk and approve the request on your laptop.','Check again');
+ else if(ready===null)present('Your laptop','Check your connection to the laptop.','Try again');
  else if(pair)present('Pair your iPhone','Create a passkey, then match the code on your laptop.','Pair iPhone');
  else present('Pair this browser','Open Luma Desk on your laptop and scan its pairing code in Chrome.','Check again');
- }catch(e){present('Cannot connect',e.message,'Try again')}
+}
+function failure(e){
+ if(e.name==='NotAllowedError')return 'Passkey verification was cancelled or unavailable.';
+ if(e.name==='TimeoutError'||e.name==='AbortError')return 'The request timed out. Check Wi-Fi and try again.';
+ return e.message||'Could not reach the laptop. Check Wi-Fi and try again.';
+}
+async function check(){
+ if(flow||pc||document.hidden)return;
+ const a=beginFlow(12000,'The laptop did not respond. Check Wi-Fi and try again.');
+ $('connect').disabled=true;
+ try{
+  if(!isSecureContext||!window.PublicKeyCredential)throw Error('Use the trusted HTTPS address in Chrome to enable passkeys.');
+  binding=localStorage.getItem('device')||b64(crypto.getRandomValues(new Uint8Array(32)));
+  localStorage.setItem('device',binding);
+  // Wi-Fi may need a moment to recover. Only this read-only probe is safe to repeat.
+  for(let n=0;;n++){
+   try{
+    const status=await api('paired',{},a);
+    requireActive(a);ready=status.paired===true;break;
+   }catch(e){
+    if(flow!==a)return;
+    if(n>=2||!(e.name==='TypeError'||e.name==='TimeoutError'||e.name==='AbortError'||e.status>=500||e.status===408))throw e;
+    await new Promise(resolve=>setTimeout(resolve,350*(n+1)));
+   }
+  }
+  if(ready)approval=null;
+  $('reason').textContent='';
+ }catch(e){
+  if(flow!==a)return;
+  ready=null;$('reason').textContent=failure(e);
+ }
+ if(flow!==a)return;
+ cancelFlow();
+ if(approval&&Date.now()>=approval.until){
+  approval=null;ready=null;$('reason').textContent='Pairing expired. Open a fresh code on the laptop.';
+ }
+ showLobby();
+ if(approval)checkTimer=setTimeout(check,2000);
 }
 $('connect').onclick=async()=>{
- if(!ready&&!pair)return check();
- $('connect').disabled=true;$('reason').textContent='';
+ if(document.hidden||pc||$('lobby').hidden)return;
+ if(flow&&!(flow.prompt&&flow.interrupted))return;
+ $('reason').textContent='';
+ if(approval||ready===null||(!ready&&!pair))return check();
+ $('connect').disabled=true;
+ const a=beginFlow(18000,'The laptop did not respond. Check Wi-Fi and try again.');
  try{
- const r=await verify(!ready);
- if(!ready){
- present(r.code,'Match this code in Luma Desk and approve the request on your laptop.');
- let count=0;
- const poll=async()=>{try{if((await api('paired')).paired)return check()}catch{}
- if(++count<60)checkTimer=setTimeout(poll,2000);else present('Pairing expired','Open a fresh code from the laptop.')};
- poll();return
- }
- await connect(r.grant);
- }catch(e){end(e.name==='NotAllowedError'?'Passkey verification was cancelled or unavailable.':e.message)}
+  const r=await verify(!ready,a);
+  requireActive(a);
+  if(!ready){
+   approval={code:r.code,until:Date.now()+120000};cancelFlow();showLobby();check();return;
+  }
+  await connect(r.grant,a);
+ }catch(e){if(flow===a)end(failure(e))}
 };
-check();
 
-let pc,ch,frames,feedback,timer,toastTimer,ping=0,stats={},previous,shown=0,decoded=0,decode,parts=[],length=0,webcodecs=false,waiting=true,codecId='',started=false;
+let pc,ch,frames,feedback,toastTimer,ping=0,stats={},previous,shown=0,decoded=0,decode,parts=[],length=0,webcodecs=false,waiting=true,codecId='',started=false;
 const video=$('video'),canvas=$('canvas'),sound=$('sound'),ctx=canvas.getContext('2d',{alpha:false,desynchronized:true});
-const send=m=>{if(ch?.readyState==='open')ch.send(JSON.stringify(m))};
+const send=m=>{try{if(ch?.readyState==='open')ch.send(JSON.stringify(m))}catch{/* transport already closing */}};
 const toast=text=>{clearTimeout(toastTimer);$('toast').textContent=text;show('toast',true);toastTimer=setTimeout(()=>show('toast',false),3600)};
 const config=()=>send({t:'quality',mode:$('quality').value,codec:$('codec').value,webcodecs});
-let frameMonitor,lastPong=0,testTimer;
+let frameMonitor,lastPong=0,lastSeen=0,testTimer;
+// performance.now() can pause while iOS sleeps.
+function markPong(){lastPong=performance.now();lastSeen=Date.now()}
+function stalePong(){return lastSeen!==0&&(performance.now()-lastPong>8500||Date.now()-lastSeen>8500)}
+function sessionReady(){
+ if(!started||ch?.readyState!=='open'||!flow)return;
+ clearTimeout(flow.timer);flow.until=Infinity;show('loading',false);
+}
 function first(){
- if(started)return;
- started=true;clearTimeout(timer);show('loading',false);layout();
+ if(started||!pc)return;
+ started=true;sessionReady();layout();
 }
 let rawBytes=0,rawDrops=0,stamp=null,epoch=0,sample={};
 function playback(){
@@ -79,8 +162,8 @@ function noDecoder(){
  webcodecs=false;resetDecoder();config();toast('Switching to the browser’s video track');
 }
 function resetDecoder(){
- if(decode&&decode.state!=='closed')decode.close();
- decode=null;waiting=true;parts=[];length=0;codecId='';stamp=null;
+ const old=decode;decode=null;waiting=true;parts=[];length=0;codecId='';stamp=null;
+ if(old&&old.state!=='closed')old.close();
 }
 function receiveFrame(event){
  if(!webcodecs||stats.transport!=='frames')return;
@@ -162,8 +245,8 @@ function averageMs(total,last,count){
  if(count>0)return 1000*delta(total,last)/count;
 }
 async function report(){
- if(!pc||ch?.readyState!=='open')return;
- if(performance.now()-lastPong>8500){end("The laptop stopped responding. Check Wi-Fi and reconnect.");return}
+ if(!pc)return;
+ if(ch?.readyState!=='open'||stalePong()){end("The laptop stopped responding. Check Wi-Fi and reconnect.");return}
  const current=pc,generation=epoch,raw=stats.transport==='frames';
  send({t:'ping',id:performance.now()});
  if(!stats.transport)return;
@@ -218,7 +301,7 @@ function message(e){
  case 'cursor':followCursor(m);break;
  case 'windowRect':if(request==='focusWindow')frameWindow(m);break;
  case 'windowVideo':setWindowVideo(m.on===true);break;
- case 'latency':testMode(m.active);break; case 'wake':toast('Display wake requested');break; case 'pong':lastPong=performance.now();ping=performance.now()-m.id;break;
+ case 'latency':testMode(m.active);break; case 'wake':toast('Display wake requested');break; case 'pong':markPong();ping=performance.now()-m.id;break;
  case 'clipboard':$('clip').value=m.text;toast('Laptop text loaded');break;
  case 'confirm':if(confirm('Confirm '+m.action+' on the laptop? You will lose this connection.'))send({t:'system',action:m.action,nonce:m.nonce,confirm:true});break;
  case 'dark':$('dark').classList.toggle('chosen',m.on);break;
@@ -248,13 +331,14 @@ function message(e){
  break;
  }
 }
-async function connect(grant){
+async function connect(grant,a){
  show('lobby',false);show('session',true);show('loading',true);show('video',true);show('canvas',false);
  $('loading').textContent='Connecting securely…';layout();
  stats={};ping=0;decoded=shown=rawBytes=rawDrops=0;started=false;resetMetrics();
  webcodecs=typeof VideoDecoder==='function'&&typeof EncodedVideoChunk==='function';
  const p=pc=new RTCPeerConnection({iceServers:[],bundlePolicy:'max-bundle'});
- timer=setTimeout(()=>end('No video yet. Verify Windows is unlocked and this network allows devices to communicate.'),20000);
+ lastSeen=0;
+ watch(a,20000,'Connection timed out. Verify Windows is unlocked and this network allows devices to communicate.');
  p.ontrack=e=>{
  if(pc!==p)return;
  const audio=e.track.kind==='audio';const el=audio?sound:video;
@@ -273,27 +357,69 @@ async function connect(grant){
  syncChannel.onmessage=e=>{if(pc===p)syncPlayer?.packet(e.data)};
  syncChannel.onclose=()=>{if(pc===p&&syncPlayer)syncFailed('Audio link closed. Reconnect to sync.')};
  ch.onmessage=e=>{if(pc===p)message(e)};
- ch.onopen=()=>{if(pc!==p)return;lastPong=performance.now();config();send({t:'ping',id:performance.now()});feedback=setInterval(report,1000);$('loading').textContent='Starting video…'};
+ ch.onopen=()=>{if(pc!==p)return;markPong();config();send({t:'ping',id:performance.now()});feedback=setInterval(()=>{if(pc===p)report()},1000);$('loading').textContent='Starting video…';sessionReady()};
  ch.onclose=()=>{if(p===pc)end('Session ended on the laptop.')};
- await p.setLocalDescription(await p.createOffer());
- const remote=await api('offer',{grant,sdp:p.localDescription.sdp});if(p!==pc)return;
+ const offer=await p.createOffer();requireActive(a);
+ await p.setLocalDescription(offer);requireActive(a);
+ const remote=await api('offer',{grant,sdp:p.localDescription.sdp},a);requireActive(a);
  await p.setRemoteDescription(remote);
 }
+// Closing a frozen transport can throw even when it still reports "open".
+// Never make restoring the lobby or stopping other media depend on one API.
+function cleanup(fn){try{fn()}catch{}}
 function end(reason=''){
- testMode(false);clearMods();clearTimeout(timer);clearInterval(feedback);
- if(ch?.readyState==='open'){send({t:'release'});send({t:'bye'})}
- const p=pc;pc=null;ch=null;frames=syncChannel=null;p?.close();
- syncError='';
- if(frameMonitor!=null)video.cancelVideoFrameCallback?.(frameMonitor);
- audioState('laptop',false);
- resetDecoder();video.srcObject=null;sound.srcObject=null;ctx.clearRect(0,0,canvas.width,canvas.height);
- for(const id of ['session','panel','keypad','toast'])show(id,false);
+ cancelFlow();clearInterval(feedback);clearTimeout(toastTimer);
+ const p=pc;pc=null;
+ send({t:'release'});send({t:'bye'});
+ ch=frames=syncChannel=null;
+ showLobby();$('reason').textContent=reason;
+ for(const id of ['panel','keypad','toast'])show(id,false);
  $('dark').classList.remove('chosen');
- $('clip').value='';$('type').value='';show('lobby',true);$('reason').textContent=reason;$('connect').disabled=false;
- setWindowVideo(false);
+ $('clip').value='';$('type').value='';
+ cleanup(()=>p?.close());
+ cleanup(()=>{if(frameMonitor!=null)video.cancelVideoFrameCallback?.(frameMonitor)});
+ frameMonitor=null;video.onplaying=null;
+ syncError='';started=false;
+ cleanup(()=>audioState('laptop',false));
+ cleanup(()=>{sound.srcObject=null});
+ cleanup(()=>{video.srcObject=null});
+ cleanup(resetDecoder);
+ cleanup(()=>ctx.clearRect(0,0,canvas.width,canvas.height));
+ cleanup(clearMods);cleanup(()=>testMode(false));cleanup(()=>setWindowVideo(false));
 }
-window.addEventListener('pagehide',()=>{if(pc)end()});
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&pc)end('Disconnected when Chrome went into the background.')});
+const backgroundReason='Disconnected when Chrome went into the background.';
+function background(leaving){
+ if(!leaving&&flow?.prompt){flow.interrupted=true;return}
+ clearTimeout(checkTimer);
+ if(pc||flow)end(pc?backgroundReason:'Interrupted. Tap to try again.');
+}
+function foreground(restored=false){
+ // A suspended page can return with its old JS objects and no hide event.
+ if(restored&&(pc||flow))end(backgroundReason);
+ if(document.hidden)return;
+ if(flow&&Date.now()>=flow.until)end(flow.reason);
+ if(pc){
+  if(['failed','closed','disconnected'].includes(pc.connectionState)||
+      ['failed','closed','disconnected'].includes(pc.iceConnectionState)||
+      !ch||['closing','closed'].includes(ch.readyState)||stalePong())
+   end('Connection ended. Check Wi-Fi and reconnect.');
+  return;
+ }
+ if(flow){
+  // Keep a real native prompt alive, but a fresh tap can supersede one
+  // that iOS abandoned without resolving or rejecting its promise.
+  if(flow.prompt&&flow.interrupted)showLobby();
+  return;
+ }
+ showLobby();
+ if(ready===null||approval)check();
+}
+window.addEventListener('pagehide',()=>background(true));
+window.addEventListener('pageshow',e=>foreground(e.persisted));
+window.addEventListener('focus',()=>foreground());
+document.addEventListener('freeze',()=>background(true));
+document.addEventListener('resume',()=>foreground(true));
+document.addEventListener('visibilitychange',()=>document.hidden?background(false):foreground());
 $('end').onclick=()=>end();$('quality').onchange=$('codec').onchange=config;
 $('more').onclick=()=>{show('panel',true);renderMetrics()};$('close').onclick=()=>show('panel',false);
 let audioRoute='laptop',tabLive=false,playAttempt=0;
@@ -673,7 +799,10 @@ field.addEventListener('beforeinput',e=>{
 });
 field.addEventListener('compositionend',()=>{inputText(field.value);field.value=''});
 field.addEventListener('input',e=>{if(!e.isComposing){inputText(field.value);field.value=''}});
-window.addEventListener('blur',()=>{clearMods();resetTouch();send({t:'release'})});
+window.addEventListener('blur',()=>{
+ if(flow?.prompt)flow.interrupted=true;
+ cleanup(clearMods);cleanup(resetTouch);send({t:'release'});
+});
 window.addEventListener('keydown',e=>{
  if(!pc||!$('panel').hidden||!$('keypad').hidden||!e.code||e.metaKey&&e.code==='KeyL')return;
  e.preventDefault();key(e.code,true);
@@ -696,3 +825,5 @@ $('sample').onpointerdown=e=>{
  $('sample').classList.toggle('active');
 };
 $('finish').onclick=()=>{send({t:'latency',action:'end'});testMode(false)};
+
+check();

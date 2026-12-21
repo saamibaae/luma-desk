@@ -919,6 +919,26 @@ impl Session<'_> {
     }
 }
 
+fn parse_offer(offer: &str) -> Result<(Offer, SdpOffer)> {
+    let caps = Offer::parse(offer)?;
+    // ICE-lite responds to the first authenticated connectivity check. The
+    // browser's private addresses, including .local candidates, are unnecessary.
+    let mut sdp = String::with_capacity(offer.len());
+    for line in offer.lines() {
+        if !line.starts_with("a=candidate:") && !line.starts_with("a=end-of-candidates") {
+            sdp.push_str(line);
+            sdp.push_str("\r\n");
+        }
+    }
+    Ok((caps, SdpOffer::from_sdp_string(&sdp)?))
+}
+
+pub fn validate_replacement(offer: &str) -> Result<()> {
+    parse_offer(offer)
+        .map(|_| ())
+        .context("Invalid reconnect offer")
+}
+
 pub fn run(
     ffmpeg: &Path,
     local: Ipv4Addr,
@@ -938,17 +958,7 @@ pub fn run(
             "Private LAN addresses required"
         );
     }
-    let caps = Offer::parse(offer)?;
-    // ICE-lite responds to the first authenticated connectivity check. The
-    // browser's private addresses, including .local candidates, are unnecessary.
-    let mut sdp = String::with_capacity(offer.len());
-    for line in offer.lines() {
-        if !line.starts_with("a=candidate:") && !line.starts_with("a=end-of-candidates") {
-            sdp.push_str(line);
-            sdp.push_str("\r\n");
-        }
-    }
-    let incoming = SdpOffer::from_sdp_string(&sdp)?;
+    let (caps, incoming) = parse_offer(offer)?;
     let socket =
         UdpSocket::bind((local, port)).context("Cannot bind the private WebRTC UDP socket")?;
     let addr = socket.local_addr()?;
@@ -1093,6 +1103,13 @@ mod tests {
         assert!(Offer::parse(&OFFER.replace("recvonly", "sendrecv")).is_err());
         assert!(Offer::parse(&OFFER.replace("m=application", "m=video")).is_err());
         assert!(Offer::parse("v=0\r\n").is_err());
+    }
+
+    #[test]
+    fn malformed_replacement_is_rejected_before_stopping_the_worker() {
+        assert!(validate_replacement("").is_err());
+        assert!(validate_replacement(&OFFER.replace("recvonly", "sendrecv")).is_err());
+        assert!(validate_replacement(&"x".repeat(128 * 1024 + 1)).is_err());
     }
 
     #[test]

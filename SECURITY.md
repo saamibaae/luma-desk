@@ -14,6 +14,8 @@ Use this early build only on a trusted Private home network. People who can cont
 
 The bookmark contains no session credential. A reachable unpaired browser may see the pairing page. It cannot use the bookmark to join an existing video session. The phone needs its local browser binding and a fresh WebAuthn assertion with user verification. The host issues a single-use, peer-bound signaling grant valid for 25 seconds. Only one session can be active. The private dashboard link, pairing QR codes, browser storage and an unlocked paired phone deserve separate protection.
 
+A fresh verified connection from the paired browser replaces a previous stream if its disconnect message never arrived. The previous worker releases control and closes before the replacement starts. Returning to the page alone cannot resume streaming. If two tabs in the paired browser connect, the latest verified connection takes control.
+
 Travel access requires a pre-existing pairing. It binds one additional selected Private network temporarily, suspending the normal home listener. The certificate download listener stays off. The dashboard cannot approve a new pairing while traveling. The host checks the selected network, IPv4 address, prefix and expiry. Travel mode ends on a detected change, address removal, manual stop or restart. Ownership of the network remains the user's responsibility.
 
 A controlled network is still important. Nearby devices may see discovery traffic, send requests or try to interrupt availability. The local machine and phone must be trustworthy. Anyone physically at an unlocked laptop can use it. If you lose your phone, stop hosting immediately, return to home mode and use **Forget this phone**. Do not depend on the dark overlay for physical security.

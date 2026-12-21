@@ -37,6 +37,8 @@ This mode requires both devices to be on the same local network. It cannot reach
 
 Open the bookmark, tap **Connect** and approve the passkey using Face ID or your device passcode. Rotate to landscape. Windows needs to stay unlocked. The app leaves your existing sleep settings alone.
 
+Switching apps, locking the phone or leaving the tab ends the stream. When you come back, tap the connection button and verify your passkey again. If Chrome closed, reopen the bookmark in the same regular profile. This replaces any previous session and starts with audio on **Laptop**. You can leave the laptop browser closed.
+
 | To do this | Use this control |
 |---|---|
 | Move and click | Tap the desktop directly. Hold for right click. Use **Touch** to switch to a relative trackpad. |
@@ -82,6 +84,8 @@ Tap **Play both without sync** to keep normal laptop playback and stream audio t
 4. Choose **Stop tab sync**, stop sharing in Chrome or close the dashboard to return to **Laptop**. Other apps keep playing locally.
 
 ## If something does not work
+
+- **Last frame frozen after switching apps** — reload the page once in the paired Chrome profile, then connect again. Keep your site data and passkey. Clearing them can require another pairing at the laptop.
 
 - **No local address** — confirm the tray is running, the network is still Private, and the correct Wi-Fi network is selected. The phone and laptop must be able to reach each other. The router needs local multicast discovery for laptop.local. VPNs, guest isolation and another device using that name can interfere. Do not click past TLS warnings or substitute a raw IP for the passkey address.
 - **No frames** — unlock Windows locally, check that the lid is open, and try Wake display. If a stream is active, switching to H.264 can help a device with limited HEVC support. Check that FFmpeg still supports ddagrab, vpp_amf and h264_amf, or the NVIDIA/software fallback.

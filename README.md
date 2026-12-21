@@ -6,6 +6,10 @@ The Rust host runs in the Windows tray. **You can close the laptop browser after
 
 [Setup and controls](START-HERE.md) · [Build and test](#build-on-windows) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md)
 
+## New in 0.3.1
+
+**Reconnect after switching apps.** Leaving Chrome ends the stream and keeps the pairing. Return to the same tab or reopen the bookmark and verify your passkey again. A fresh sign-in can replace a previous connection even when the phone missed its disconnect message.
+
 ## New in 0.3.0
 
 - **Two fingers scroll at any zoom.** Pinch to zoom around your fingertips. Tap **Pan** to move the enlarged view with one finger, then tap it again to resume control.

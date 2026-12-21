@@ -79,7 +79,7 @@ async function main(){
  assert((await call('approve',{code:state.pending.code})).ok);
  assert.equal((await fetchLocal(setup.certUrl)).status,403);
  assert((await call('approve',{code:state.pending.code})).error);
- await p.getByRole('button',{name:'Connect',exact:true}).waitFor();console.log('Paired');
+ await p.waitForFunction(()=>ready===true&&!document.getElementById('connect').disabled);console.log('Paired');
  await shot(p,'phone');await page.reload();await page.locator('#paired').waitFor();await shot(page,'admin');
  await p.setViewportSize({width:874,height:402});
  const denied=await p.evaluate(async()=>{try{await api('offer',{sdp:'',grant:'expired'});return false}catch{return true}});
@@ -98,7 +98,7 @@ async function main(){
  try{
   const guest=await other.newPage();
   await guest.goto(p.url());
-  await guest.getByRole('button',{name:'Check again'}).waitFor({timeout:8000});
+  await guest.locator('#connect:enabled').waitFor({timeout:8000});
   assert.equal(await guest.locator('#heading').textContent(),'Pair this browser');
   assert(await guest.locator('#session').isHidden());
   assert(await guest.evaluate(()=>!pc&&!video.srcObject&&!sound.srcObject));
@@ -205,6 +205,7 @@ async function main(){
  await p.evaluate(()=>message({data:JSON.stringify({t:'audio',route:'laptop',error:'Stale',request:audioRequest-1})}));
  await p.waitForFunction(()=>syncPlayer?.metrics().played>30);
  await p.locator('#close').click();
+ await require('./reconnect.cjs').testReconnect(p,cdp,call,pause);
  }
  await p.locator('#end').click();await pause(550);
  assert(await p.evaluate(()=>!pc&&!syncPlayer&&audioRoute==='laptop'));
@@ -237,7 +238,7 @@ async function main(){
  console.log('PASS travel expiry, pairing protection and home restoration');
  assert((await call('revoke')).ok);
  assert(!(await call('status')).paired);
- await p.reload();await p.getByRole('button',{name:'Check again'}).waitFor();
+ await p.reload();await p.locator('#connect:enabled').waitFor();
  await call('disable');assert(!(await call('status')).address);
  assert.deepEqual(errors,[]);
  console.log('PASS local-only Chrome lab');

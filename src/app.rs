@@ -93,6 +93,12 @@ struct State {
     notice: String,
 }
 impl State {
+    fn reap_worker(&mut self) {
+        if self.access.active.as_mut().is_some_and(Active::done) {
+            self.access.active = None;
+            tray::status(self.hosting.is_some(), false);
+        }
+    }
     fn halt(&mut self) {
         self.access = Access::default();
         self.hosting = None;
@@ -309,10 +315,7 @@ impl App {
                     s.halt();
                 }
             }
-            if s.access.active.as_mut().is_some_and(Active::done) {
-                s.access.active = None;
-                tray::status(s.hosting.is_some(), false);
-            }
+            s.reap_worker();
             return s.access.active.is_some();
         }
         false
@@ -352,6 +355,7 @@ impl App {
         let mut response = json!({"ok":true});
         match r.path.as_str() {
             "/status" => {
+                s.reap_worker();
                 let selected = s.identity.profile.clone();
                 if s.travel.is_some() {
                     self.refresh_locked(&mut s);
@@ -565,10 +569,17 @@ impl App {
             "/api/offer" => {
                 ensure!(known, "Browser pairing revoked");
                 Once::take(&mut s.access.grant, field(v, "grant")?, peer, 25)?;
-                if s.access.active.as_mut().is_some_and(|a| !a.done()) {
-                    bail!("A session is already running. Disconnect it first.")
+                let offer = field(v, "sdp")?;
+                let encoder = ffmpeg()?;
+                if s.access.active.is_some() {
+                    // A suspended tab may never deliver its final WebRTC message.
+                    // Only a fresh, verified offer can replace it. Drop the worker
+                    // under the session lock to release input, audio and UDP first.
+                    crate::stream::validate_replacement(offer)?;
+                    s.access.active = None;
+                    tray::status(true, false);
                 }
-                let (active, answer) = Active::launch(&ffmpeg()?, l.ip, peer, field(v, "sdp")?)?;
+                let (active, answer) = Active::launch(&encoder, l.ip, peer, offer)?;
                 if s.travel
                     .as_ref()
                     .is_some_and(|t| Instant::now() >= t.until || !t.lan.current())
