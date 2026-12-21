@@ -6,6 +6,12 @@ The Rust host runs in the Windows tray. **You can close the laptop browser after
 
 [Setup and controls](START-HERE.md) · [Build and test](#build-on-windows) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md)
 
+## On this branch
+
+In **Touch**, tap or swipe with one finger directly on the picture. Luma Desk sends [native Windows touch](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-injecttouchinput). For apps built around a mouse, scroll with two fingers or switch to **Pad**. Pinch zoom stays local to the phone. A second finger cancels any active single contact.
+
+The stream worker can wake on a packet between media updates. If Windows cannot set up the wait, the worker falls back to the previous sleep interval. The tray process has no extra idle timer.
+
 ## New in 0.3.1
 
 **Reconnect after switching apps.** Leaving Chrome ends the stream and keeps the pairing. Return to the same tab or reopen the bookmark and verify your passkey again. A fresh sign-in can replace a previous connection even when the phone missed its disconnect message.
@@ -70,6 +76,10 @@ node tests/browser.cjs
 ```
 
 The test maps laptop.local to loopback inside the test browser. It verifies the certificate and hostname independently, exercises pairing, checks an unauthorized request is rejected, renders moving video, disconnects and revokes access. It makes no changes to Windows trust or DNS. Never distribute the test build. To extend the run, set SOAK_SECONDS to 1800 or CYCLES to 100.
+
+Set `INPUT_TIMING=1` before the browser test to collect median and 95th percentile round trips during video. It alternates single pings with pings after four zero-distance pointer messages. The synthetic worker rejects desktop input, so burst timings include rejection replies. Compare the same video settings on an idle machine. These measurements exclude physical touch, Windows injection, Wi-Fi and the return video path.
+
+The gesture tests also drive Chrome touch events through the live loopback connection. The isolated worker must reject every desktop input message. To test a release build with a paired phone, try a tap, a short swipe, a long fling, a reversal and a pinch in a browser article and a Windows list. Test after zooming and after a reconnect. Check that an interrupted swipe never clicks an item or leaves it pressed.
 
 For an idle sample, close the dashboard, disconnect the phone and use `node tests/idle.cjs --pid NUMBER --seconds 600` with the tray process ID. This includes discovery. A lab-only idle sample excludes the tray and LAN discovery. Browser control RTT excludes capture, encode, phone decoding and presentation. See [real device tests](START-HERE.md#check-real-performance) before drawing conclusions about latency or fps.
 

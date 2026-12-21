@@ -1,5 +1,6 @@
 //! One authenticated desktop session per worker. The browser initiates ICE and
 //! DTLS. No candidates supplied by it cause DNS lookups or outbound probes.
+mod packet_wait;
 use std::{
     io::{self, ErrorKind, Write},
     net::{IpAddr, Ipv4Addr, UdpSocket},
@@ -1029,6 +1030,7 @@ fn drive(
     let addr = socket.local_addr()?;
     let mut buf = [0; 4096];
     let mut received = false;
+    let mut wake = packet_wait::PacketWait::new(socket);
     while rtc.is_alive() && !crate::STOP.load(std::sync::atomic::Ordering::Relaxed) {
         let due = match rtc.poll_output()? {
             Output::Transmit(tx) => {
@@ -1082,7 +1084,13 @@ fn drive(
             Ok(_) => received = true,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if ticked || !session.tick(rtc, now)? {
-                    thread::sleep((due - now).min(Duration::from_millis(1)));
+                    let delay = due
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(1));
+                    if !delay.is_zero() && wake.as_ref().and_then(|w| w.wait(delay)).is_none() {
+                        wake = None;
+                        thread::sleep(delay);
+                    }
                 }
             }
             Err(e) => return Err(e.into()),

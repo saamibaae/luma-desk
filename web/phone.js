@@ -614,10 +614,36 @@ $('follow').onclick=()=>{
  follow=!follow;
  $('follow').classList.toggle('chosen',follow);$('follow').setAttribute('aria-pressed',String(follow));
 };
+function screenPoint(p,clip=false){
+ const r=screenBox.getBoundingClientRect(),px=(p.x-r.left)/r.width,py=(p.y-r.top)/r.height;
+ if(!r.width||!r.height||(!clip&&(px<0||py<0||px>1||py>1)))return null;
+ return {x:clamp(px,0,1),y:clamp(py,0,1)};
+}
 function position(p){
- const r=screenBox.getBoundingClientRect();const px=(p.x-r.left)/r.width,py=(p.y-r.top)/r.height;
- if(!r.width||!r.height||(!held&&(px<0||py<0||px>1||py>1)))return false;
- send({t:'point',x:clamp(px,0,1),y:clamp(py,0,1)});return true;
+ const at=screenPoint(p,held);if(!at)return false;
+ send({t:'point',...at});return true;
+}
+// Only stationary fingers wait briefly for a possible pinch partner.
+// The first deliberate movement or lift always goes out in the same event.
+function touchContact(g,phase,p){
+ clearTimeout(hold);
+ if(!g.start)return; // The finger landed in a margin.
+ if(!g.live){
+  g.live=true;g.at=g.start;send({t:'touch',phase:'down',...g.start});
+ }
+ if(phase!=='down'){
+  if(p&&g.moved)g.at=screenPoint(p,true)||g.at;
+  send({t:'touch',phase,...g.at});
+ }
+ if(phase==='up'){g.live=false;return}
+ // Stationary Windows contacts need updates for press and hold.
+ hold=setTimeout(()=>{
+  if(gesture===g&&g.live)touchContact(g,'move');
+ },40);
+}
+function directContact(g,p,up){
+ if(Math.hypot(p.x-g.origin.x,p.y-g.origin.y)>=2.5)g.moved=true;
+ if(up||g.moved)touchContact(g,up?'up':'move',p);
 }
 function click(button='left'){send({t:'button',button,down:true});send({t:'button',button,down:false})}
 function setPan(enabled){
@@ -626,7 +652,8 @@ function setPan(enabled){
 }
 let wheelBurst;
 function cancelGesture(){
- if(gesture?.frame)cancelAnimationFrame(gesture.frame);
+ if(gesture?.live)send({t:'touch',phase:'cancel'});
+ if(gesture?.frame!=null)cancelAnimationFrame(gesture.frame);
  clearTimeout(gesture?.stationary);
  clearTimeout(hold);if(held)send({t:'button',button:'left',down:false});held=false;
  gesture=null;wheelBurst=null;drag=false;$('drag').classList.remove('chosen');
@@ -663,7 +690,11 @@ function twoFinger(g,stationary=false){
   const travel=Math.hypot(q.x-base.x,q.y-base.y),spread=Math.abs(q.d-base.d);
   const both=Math.min(a,b)>=2;
   const parallel=both&&ax*bx+ay*by>.5*a*b;
-  if(parallel&&travel>=5)g.kind='scroll';
+  if(parallel&&travel>=3){
+   g.kind='scroll';
+   const dx=Math.abs(q.x-base.x),dy=Math.abs(q.y-base.y);
+   g.axis=dy>=1.5*dx?'y':dx>=1.5*dy?'x':'both';
+  }
   else if(!parallel&&spread>=clamp(base.d*.05,8,16)&&spread>travel*1.25){
    if(both||stationary&&spread>=18)g.kind='pinch';
    else if(!g.stationary&&spread>=18){
@@ -674,7 +705,14 @@ function twoFinger(g,stationary=false){
   clearTimeout(g.stationary);
  }
  if(g.kind==='scroll'){
-  scrollByTicks(g,(g.last.x-q.x)/46,(q.y-g.last.y)/46);
+  // A shared midpoint plus an axis lock keeps diagonal jitter out of Windows.
+  // A swipe entering from a margin must acquire a real target first.
+  if(!relative&&!g.aimed&&!screenPoint(g.start)){
+   g.last=q;
+   if(!screenPoint(q))return;
+   g.start=q;return;
+  }
+  scrollByTicks(g,g.axis==='y'?0:(g.last.x-q.x)/30,g.axis==='x'?0:(q.y-g.last.y)/30);
   g.last=q;return;
  }
  // Recompute from the original span so a clamp or asynchronous event
@@ -699,6 +737,12 @@ glass.addEventListener('pointerdown',e=>{
  }
  gesture={origin:p,moved:false,fired:false,pan:panning};
  if(panning)return;
+ if(!relative&&!drag&&e.pointerType==='touch'){
+  const g=gesture;
+  g.direct=true;g.start=screenPoint(p);
+  if(g.start)hold=setTimeout(()=>{if(gesture===g)touchContact(g,'down')},16);
+  return;
+ }
  if(drag){
  if(!relative&&!position(p))return resetTouch();
  held=true;send({t:'button',button:'left',down:true});
@@ -709,10 +753,22 @@ glass.addEventListener('pointermove',e=>{
  const p={x:e.clientX,y:e.clientY};pointers.set(e.pointerId,p);
  if(pointers.size===2&&gesture.two){
   const g=gesture;
-  if(!g.frame)g.frame=requestAnimationFrame(()=>{g.frame=null;twoFinger(g)});
+  // A pair of samples is ready immediately. Fall back to a frame only
+  // when the second pointer is stationary or its update never arrives.
+  if(g.pending!==undefined&&g.pending!==e.pointerId){
+   if(g.frame!=null)cancelAnimationFrame(g.frame);
+   g.frame=g.pending=undefined;twoFinger(g);
+  }else{
+   g.pending=e.pointerId;
+   if(g.frame==null)g.frame=requestAnimationFrame(()=>{
+    g.frame=undefined;twoFinger(g);
+    if(g.kind)g.pending=undefined;
+   });
+  }
   return;
  }
  if(gesture.two||pointers.size>1)return;
+ if(gesture.direct){directContact(gesture,p,false);return}
  if(gesture.pan){detachFocus();x+=p.x-old.x;y+=p.y-old.y;layout();return}
  const from=gesture.moved||held?old:gesture.origin;
  if(Math.hypot(p.x-gesture.origin.x,p.y-gesture.origin.y)>5){gesture.moved=true;clearTimeout(hold)}
@@ -727,12 +783,18 @@ glass.addEventListener('pointermove',e=>{
 glass.addEventListener('pointerup',e=>{
  if(!gesture||!pointers.has(e.pointerId))return;
  if(gesture.two){
-  if(!gesture.blocked)twoFinger(gesture);
+  if(!gesture.blocked){
+   pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+   twoFinger(gesture);
+  }
   pointers.delete(e.pointerId);cancelGesture();
   if(pointers.size)gesture={two:true,blocked:true};
   return;
  }
  clearTimeout(hold);pointers.delete(e.pointerId);
+ if(gesture.direct){
+  directContact(gesture,{x:e.clientX,y:e.clientY},true);cancelGesture();return;
+ }
  const tap=!gesture.pan&&!gesture.moved&&!gesture.fired&&!held&&
   Math.hypot(e.clientX-gesture.origin.x,e.clientY-gesture.origin.y)<=5;
  if(tap&&(relative||position({x:e.clientX,y:e.clientY})))click(e.button===2?'right':'left');
@@ -757,7 +819,7 @@ glass.addEventListener('wheel',e=>{
  const unit=e.deltaMode===1?1/3:e.deltaMode===2?6:1/100;
  scrollByTicks(wheelBurst,e.deltaX*unit,-e.deltaY*unit);
 },{passive:false});
-$('mode').onclick=()=>{resetTouch();relative=!relative;$('mode').textContent=relative?'Pad':'Touch';$('mode').classList.toggle('chosen',relative);toast(relative?'Trackpad · Swipe to move':'Touch · Tap where you want to click')};
+$('mode').onclick=()=>{resetTouch();relative=!relative;$('mode').textContent=relative?'Pad':'Touch';$('mode').classList.toggle('chosen',relative);toast(relative?'Trackpad · Swipe to move':'Touch · Tap or swipe with one finger')};
 $('drag').onclick=()=>{const next=!drag;resetTouch();drag=next;$('drag').classList.toggle('chosen',drag);if(drag)toast('Drag with your next swipe')};
 $('pan').onclick=()=>{
  const next=!panning&&scale>1;resetTouch();setPan(next);
@@ -765,7 +827,9 @@ $('pan').onclick=()=>{
 };
 $('fit').onclick=fit;$('right').onclick=()=>{click('right');show('panel',false)};
 window.addEventListener('resize',viewport);
-function viewport(){
+function viewport(event){
+ // Changes to the coordinate space must not turn a hold into a swipe.
+ if(gesture&&event?.type==='resize')resetTouch();
  const vv=window.visualViewport;
  if(vv){$('session').style.height=vv.height+'px';$('session').style.top=vv.offsetTop+'px'}
  layout();

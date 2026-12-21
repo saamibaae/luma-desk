@@ -125,7 +125,9 @@ async function main(){
    console.log('Synthetic soak',JSON.stringify({seconds:duration,decodeFps:fps,dropRatio:drop,submittedPerSecond:(b.submitted-a.submitted)/duration,finalSize:[b.width,b.height],codec:b.codec}));
    assert(fps>=58.5&&drop<.01,'Motion pass criteria missed');
  }
+ if(process.env.INPUT_TIMING==='1')await require('./input-timing.cjs').measureInputTiming(p,call);
  await shot(p,'live');await require('./gestures.cjs').testGestures(p);
+ await require('./gestures.cjs').testBrowserTouch(p,cdp,call);
  await p.locator('#more').click();await p.locator('#performance summary').click();
  await p.waitForFunction(()=>['hostFps','phoneFps','phoneRate'].every(k=>Number(document.getElementById(k).textContent)>0));
  await p.waitForFunction(()=>stats.transport==='frames'||!video.requestVideoFrameCallback||parseInt(document.getElementById('submittedFps').textContent,10)>0);

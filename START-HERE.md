@@ -41,8 +41,10 @@ Switching apps, locking the phone or leaving the tab ends the stream. When you c
 
 | To do this | Use this control |
 |---|---|
-| Move and click | Tap the desktop directly. Hold for right click. Use **Touch** to switch to a relative trackpad. |
-| Drag or scroll | Choose **Drag** and swipe once. Move two fingers together to scroll at any zoom. **Touch** scrolls under your fingers. **Pad** scrolls at the mouse pointer. |
+| Tap or scroll by touch | In **Touch**, tap an item or swipe with one finger on the desktop picture. Windows receives a touch contact. The app decides how scrolling, momentum and long presses work. |
+| Use the mouse | Tap **Touch** to switch to **Pad**. Swipe to move the pointer, tap to click and hold to right-click. Tap **Pad** to return to **Touch**. |
+| Scroll with two fingers | Move both fingers together at any zoom. **Touch** targets the area between your fingers. **Pad** scrolls at the mouse pointer. Use this for apps that ignore touch. |
+| Drag with the mouse | Choose **Drag** and swipe once. Lift to release. |
 | Inspect small text | Pinch around the spot you want to enlarge. Tap **Pan** and move the view with one finger. Tap **Pan** again to resume control or **Fit** to restore the full desktop. |
 | Type or send shortcuts | Open **Keys**. Tap a modifier and the next key, or use a physical keyboard. Some system shortcuts stay on iOS. |
 | Choose where sound plays | Under **Controls → Audio output**, choose **Laptop**, **Phone** or **Both**. See [audio timing](#audio-timing) for automatic sync setup and alternatives. |

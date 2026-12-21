@@ -1,5 +1,6 @@
 //! Controls for a single authenticated, interactive user session. No input
 //! hooks, shell command strings, stored clipboard contents, or access to secure desktops.
+mod touch;
 use crate::framing::{self, Target};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -44,6 +45,7 @@ use windows_sys::{
 };
 
 pub struct Controls {
+    touch: touch::Touch,
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u32>,
     remainder: [f64; 2],
@@ -58,6 +60,7 @@ impl Controls {
     pub fn new() -> Result<Self> {
         ensure!(ordinary_desktop(), "Unlock Windows locally first");
         Ok(Self {
+            touch: touch::Touch::default(),
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             remainder: [0.; 2],
@@ -81,6 +84,7 @@ impl Controls {
     }
 
     pub fn window_source(&mut self, on: bool) -> Result<Option<usize>> {
+        self.touch.cancel()?;
         ensure!(self.is_unlocked(), "Unlock Windows or reconnect first");
         let target = if on {
             Some(Target::foreground()?)
@@ -94,6 +98,7 @@ impl Controls {
     }
 
     fn release(&mut self) {
+        let _ = self.touch.cancel();
         for key in std::mem::take(&mut self.keys) {
             let _ = send(&[key_input(key, false)]);
         }
@@ -104,19 +109,40 @@ impl Controls {
     }
 
     pub fn handle(&mut self, msg: &Value) -> Result<Option<Value>> {
+        let result = self.checked(msg);
+        if result.is_err() {
+            if self.selected.is_some() && matches!(msg["t"].as_str(), Some("point" | "move")) {
+                self.outside = true;
+            }
+            let _ = self.touch.cancel();
+        }
+        result
+    }
+
+    fn checked(&mut self, msg: &Value) -> Result<Option<Value>> {
         ensure!(self.is_unlocked(), "Unlock Windows locally first");
         let event = string(msg, "t")?;
+        if event == "touch" {
+            self.touch.handle(msg, self.selected)?;
+            return Ok(None);
+        }
+        if matches!(event, "point" | "move" | "button" | "wheel") {
+            self.touch.cancel()?;
+        }
         if let Some(window) = self.selected {
             match event {
-                "button" if msg["down"] == true => {
+                "button" | "wheel" if event == "wheel" || msg["down"] == true => {
                     if self.outside {
                         return Ok(None);
                     }
                     window.accepts_input(true)?;
                 }
-                "wheel" => window.accepts_input(true)?,
                 "key" if msg["down"] == true => window.accepts_input(false)?,
-                "text" | "point" | "move" => window.accepts_input(false)?,
+                "point" => {
+                    self.outside = true;
+                    window.accepts_input(false)?;
+                }
+                "text" | "move" => window.accepts_input(false)?,
                 "launch" | "latency" | "focusWindow" => bail!("Show desktop first"),
                 _ => {}
             }
@@ -126,7 +152,6 @@ impl Controls {
             "point" => {
                 let (mut x, mut y) = (number(msg, "x")?, number(msg, "y")?);
                 if let Some(window) = self.selected {
-                    self.outside = true;
                     let Ok(mapped) = window.bounds()?.map_point(x, y) else {
                         return Ok(None);
                     };
@@ -144,8 +169,8 @@ impl Controls {
                 let y = accumulate(&mut self.remainder[1], dy);
                 if x != 0 || y != 0 {
                     send(&[mouse(MOUSEEVENTF_MOVE, x, y, 0)])?;
+                    self.outside = false;
                 }
-                self.outside = false;
                 if msg["follow"] == true && self.selected.is_none() {
                     return Ok(framing::cursor());
                 }

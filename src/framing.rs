@@ -50,6 +50,16 @@ impl Target {
         }
     }
 
+    pub fn accepts_touch(self, point: POINT) -> Result<()> {
+        self.accepts_input(false)?;
+        // Touch targets its own screen pixel, independently of the cursor.
+        ensure!(
+            unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) } == self.handle as HWND,
+            "Touch inside the visible window"
+        );
+        Ok(())
+    }
+
     pub fn accepts_input(self, pointer: bool) -> Result<()> {
         self.bounds()?;
         unsafe {
@@ -71,7 +81,7 @@ impl Target {
     }
 }
 
-fn desktop() -> (i32, i32) {
+pub(crate) fn desktop() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
